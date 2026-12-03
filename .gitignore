@@ -1,0 +1,3 @@
+.codex-worker/
+*.log
+*.tmp
