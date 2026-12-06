@@ -87,11 +87,11 @@ const SAFE_TOOL_PREFIXES = new Set([
   'cargo', 'rustc', 'go', 'dotnet', 'msbuild', 'mvn', 'gradle', 'java', 'javac',
   'cmake', 'make', 'ninja', 'tsc', 'tsx', 'vitest', 'jest', 'mocha',
   'eslint', 'prettier', 'ruff', 'mypy', 'flake8', 'black',
-  'pwsh', 'powershell', 'cmd',
+  'pwsh', 'powershell',
   'rg', 'fd', 'findstr', 'where', 'which', 'echo', 'dir', 'ls', 'cat', 'type',
   'head', 'tail', 'wc', 'sort', 'pwd', 'cd',
   'get-childitem', 'get-content', 'select-string', 'test-path',
-  'mkdir', 'new-item', 'copy-item', 'move-item', 'remove-item',
+  'mkdir', 'new-item', 'copy-item', 'move-item',
 ]);
 
 const SAFE_GIT_SUBCOMMANDS = new Set([
@@ -189,12 +189,37 @@ function stripLeadingEnvAssignments(segment) {
   return s.trim();
 }
 
-function isSafeWorkspaceCommand(command, policy, allowedRootsWithTmp) {
+function hasDisallowedCommandPaths(command, allowedRootsWithTmp) {
+  if (/(?:^|[\s"'=/\\])\.\.(?:[\/\\]|$)/.test(command)) {
+    return true;
+  }
+
+  const winPaths = command.match(/[A-Za-z]:[\/\\][^\s"'|&;<>]+/g) || [];
+  for (const p of winPaths) {
+    if (SECRET_PATH_REGEX.test(p) || !isPathWithin(p, allowedRootsWithTmp)) {
+      return true;
+    }
+  }
+
+  const unixRegex = /(?:^|[\s=])(\/(?:etc|usr|bin|sbin|var|root|boot|home|opt|tmp|mnt|Volumes|Users|private)(?:\/[^\s"'|&;<>]*)?)/g;
+  let m;
+  while ((m = unixRegex.exec(command)) !== null) {
+    const p = m[1];
+    if (SECRET_PATH_REGEX.test(p) || !isPathWithin(p, allowedRootsWithTmp)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeWorkspaceCommand(command, policy, allowedRootsWithTmp, cwd) {
   if (!command || typeof command !== 'string') return false;
   if (OUT_OF_WORKSPACE_SYS_PATH_REGEX.test(command)) return false;
+  if (/\$\(|`|<\(|>\(/.test(command)) return false;
+  if (hasDisallowedCommandPaths(command, allowedRootsWithTmp)) return false;
 
-  // Split chained commands on &&, ||, ; outside quotes (best-effort)
-  const segments = command.split(/\s*(?:&&|\|\||;)\s*/).map((s) => s.trim()).filter(Boolean);
+  // Split chained commands and pipelines so every stage is validated individually
+  const segments = command.split(/\s*(?:&&|\|\||;|\|)\s*/).map((s) => s.trim()).filter(Boolean);
   if (segments.length === 0) return false;
 
   for (const rawSeg of segments) {
@@ -220,6 +245,35 @@ function isSafeWorkspaceCommand(command, policy, allowedRootsWithTmp) {
       }
       const sub = (gitRest.split(/\s+/)[0] || '').toLowerCase();
       if (!SAFE_GIT_SUBCOMMANDS.has(sub)) return false;
+      continue;
+    }
+
+    if (baseToken === 'pwsh' || baseToken === 'powershell') {
+      if (/(?:^|\s)-(?:c|command|e|ec|enc|encodedcommand)(?:\s|$)/i.test(rest)) {
+        return false;
+      }
+      const fileMatch = rest.match(/(?:^|\s)-file\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i);
+      if (!fileMatch) return false;
+      const scriptArg = fileMatch[1] || fileMatch[2] || fileMatch[3];
+      const baseCwd = cwd || policy?.workDir || process.cwd();
+      const resolvedScript = path.resolve(baseCwd, scriptArg);
+      if (SECRET_PATH_REGEX.test(resolvedScript) || !isPathWithin(resolvedScript, allowedRootsWithTmp)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (baseToken === 'node' || baseToken === 'bun' || baseToken === 'deno') {
+      if (/(?:^|\s)(?:-e|--eval|-p|--print|eval)(?:\s|$)/i.test(rest)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (baseToken === 'python' || baseToken === 'python3' || baseToken === 'py') {
+      if (/(?:^|\s)-c(?:\s|$)/i.test(rest)) {
+        return false;
+      }
       continue;
     }
 
@@ -365,7 +419,7 @@ function evaluateCommandExecution(params, policy) {
       }
     }
 
-    if (isSafeWorkspaceCommand(command, policy, allowedRootsWithTmp)) {
+    if (isSafeWorkspaceCommand(command, policy, allowedRootsWithTmp, cwd)) {
       return {
         outcome: 'approve',
         riskLevel: 'low',

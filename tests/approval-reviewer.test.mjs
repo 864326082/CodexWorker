@@ -238,3 +238,48 @@ test('handles legacy execCommandApproval and mcpServer/elicitation/request', () 
   assert.equal(mcpPause.outcome, 'pause');
   assert.deepEqual(mcpPause.response, { action: 'cancel', content: null });
 });
+
+test('blocks pipeline, command substitution, inline interpreters, and out-of-workspace paths', () => {
+  const bypassAttempts = [
+    'echo ok | evil-tool --steal',
+    'echo $(whoami)',
+    'echo `whoami`',
+    'pwsh -Command "Remove-Item -Recurse -Force D:\\Other"',
+    'pwsh -NoProfile -EncodedCommand ZQBjAGgAbwAgADEA',
+    `pwsh -NoProfile -File ${path.join(OUTSIDE_DIR, 'evil.ps1')}`,
+    'cmd /c dir',
+    'node -e "process.exit(0)"',
+    'python -c "import os"',
+    `Remove-Item -Recurse -Force ${OUTSIDE_DIR}`,
+    `cat ${path.join(OUTSIDE_DIR, 'secret.txt')}`,
+    'cat ../../etc/hosts',
+  ];
+
+  for (const cmd of bypassAttempts) {
+    const decl = evaluateApprovalRequest(
+      'item/commandExecution/requestApproval',
+      { itemId: 'b1', threadId: 't1', turnId: 'u1', startedAtMs: 1, command: cmd, cwd: WORK_DIR },
+      basePolicy({ onUncertain: 'decline' }),
+    );
+    assert.equal(decl.outcome, 'deny', `Expected deny for bypass attempt: ${cmd}`);
+    assert.deepEqual(decl.response, { decision: 'decline' });
+
+    const paused = evaluateApprovalRequest(
+      'item/commandExecution/requestApproval',
+      { itemId: 'b2', threadId: 't1', turnId: 'u1', startedAtMs: 1, command: cmd, cwd: WORK_DIR },
+      basePolicy({ onUncertain: 'pause' }),
+    );
+    assert.equal(paused.outcome, 'pause', `Expected pause for bypass attempt: ${cmd}`);
+    assert.deepEqual(paused.response, { decision: 'cancel' });
+  }
+
+  // Allowed relative script and regular module invocation remain approved
+  for (const safeCmd of ['pwsh -NoProfile -File scripts/check.ps1', 'python -m pytest tests -q', 'git diff main..feature']) {
+    const ok = evaluateApprovalRequest(
+      'item/commandExecution/requestApproval',
+      { itemId: 's1', threadId: 't1', turnId: 'u1', startedAtMs: 1, command: safeCmd, cwd: WORK_DIR },
+      basePolicy(),
+    );
+    assert.equal(ok.outcome, 'approve', `Expected approve for safe command: ${safeCmd}`);
+  }
+});

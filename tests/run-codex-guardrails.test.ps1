@@ -59,6 +59,14 @@ try {
     $code4 = $LASTEXITCODE
     Assert-True ($code4 -eq 1) "Expected exit 1 for -GoalAction get without -SessionId, got $code4"
     Write-Output 'PASS: -GoalAction get without -SessionId rejected with exit 1'
+
+    # 7. Concurrent/same-second invocations sharing -OutDir must produce distinct collision-free runDir names
+    $runDirs = @(Get-ChildItem -LiteralPath $outDir -Directory | Select-Object -ExpandProperty Name)
+    Assert-True ($runDirs.Count -ge 2) "Expected at least 2 distinct run directories under $outDir, got $($runDirs.Count)"
+    foreach ($rd in $runDirs) {
+        Assert-True ($rd -match '^run-\d{8}-\d{6}-p\d+-[0-9a-f]{6}$') "Unexpected runDir format: $rd"
+    }
+    Write-Output "PASS: collision-free runDir format verified ($($runDirs.Count) distinct dirs)"
 } finally {
     Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -16,6 +16,7 @@ const scenario = process.env.MOCK_SCENARIO || 'goal_complete';
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let currentGoal = null;
 const threadId = 'thread-mock-001';
+let turnStartCount = 0;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -93,6 +94,31 @@ rl.on('line', (line) => {
   }
 
   if (msg.method === 'thread/goal/get') {
+    if (scenario === 'goal_auto_turn_race' && turnStartCount === 1 && currentGoal?.status === 'active') {
+      // Emit turn 2 started + fast completion WHILE thread/goal/get is in flight
+      send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId, turn: { id: 'turn-2', status: 'inProgress', items: [] } } });
+      currentGoal = { ...currentGoal, status: 'complete', tokensUsed: 450 };
+      send({ jsonrpc: '2.0', method: 'thread/goal/updated', params: { threadId, turnId: 'turn-2', goal: currentGoal } });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          completedAtMs: 40,
+          threadId,
+          turnId: 'turn-2',
+          item: { type: 'agentMessage', id: 'm2', text: 'Auto turn completed (turnStarts=' + turnStartCount + ')' },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: { threadId, turn: { id: 'turn-2', status: 'completed', items: [] } },
+      });
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', id: msg.id, result: { goal: { ...currentGoal, status: 'active' } } });
+      }, 20);
+      return;
+    }
     send({ jsonrpc: '2.0', id: msg.id, result: { goal: currentGoal } });
     return;
   }
@@ -115,9 +141,29 @@ rl.on('line', (line) => {
   }
 
   if (msg.method === 'turn/start') {
-    const turnId = 'turn-1';
+    turnStartCount++;
+    const turnId = 'turn-' + turnStartCount;
     send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId, status: 'inProgress', items: [] } } });
     send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId, turn: { id: turnId, status: 'inProgress', items: [] } } });
+
+    if (scenario === 'goal_auto_turn_race') {
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          completedAtMs: 25,
+          threadId,
+          turnId,
+          item: { type: 'agentMessage', id: 'm1', text: 'First turn done, auto turn pending' },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: { threadId, turn: { id: turnId, status: 'completed', items: [] } },
+      });
+      return;
+    }
 
     if (scenario === 'goal_complete') {
       // 1. Safe command approval
@@ -339,4 +385,16 @@ test('goal control actions get, pause, and clear execute cleanly with exit 0', a
     if (action === 'pause') assert.equal(result.goal.status, 'paused');
     if (action === 'clear') assert.equal(result.goal, null);
   }
+});
+
+test('goal_auto_turn_race catches auto turn emitted while thread/goal/get is in flight without duplicate turn/start', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-runner-race-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const { code, result } = await runRunner(tmpDir, {}, 'goal_auto_turn_race');
+  assert.equal(code, 0);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.turns_completed, 2);
+  assert.equal(result.goal.status, 'complete');
+  assert.equal(result.last_message, 'Auto turn completed (turnStarts=1)');
 });

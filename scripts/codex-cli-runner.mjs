@@ -187,22 +187,36 @@ async function run() {
 
   let turnStartedWaiters = [];
   let turnCompletedWaiters = [];
+  let unseenTurnStarted = false;
+  const completedTurnsQueue = [];
 
-  const waitForNextTurnStarted = (ms) => new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      turnStartedWaiters = turnStartedWaiters.filter((fn) => fn !== onStart);
-      resolve(false);
-    }, ms);
-    const onStart = () => {
-      clearTimeout(timer);
-      resolve(true);
-    };
-    turnStartedWaiters.push(onStart);
-  });
+  const waitForNextTurnStarted = (ms) => {
+    if (unseenTurnStarted || activeTurnId !== null || completedTurnsQueue.length > 0) {
+      unseenTurnStarted = false;
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        turnStartedWaiters = turnStartedWaiters.filter((fn) => fn !== onStart);
+        resolve(false);
+      }, ms);
+      const onStart = () => {
+        clearTimeout(timer);
+        unseenTurnStarted = false;
+        resolve(true);
+      };
+      turnStartedWaiters.push(onStart);
+    });
+  };
 
-  const waitForTurnCompleted = () => new Promise((resolve, reject) => {
-    turnCompletedWaiters.push({ resolve, reject });
-  });
+  const waitForTurnCompleted = () => {
+    if (completedTurnsQueue.length > 0) {
+      return Promise.resolve(completedTurnsQueue.shift());
+    }
+    return new Promise((resolve, reject) => {
+      turnCompletedWaiters.push({ resolve, reject });
+    });
+  };
 
   const rejectAllWaiters = (err) => {
     for (const [, p] of pending) p.reject(err);
@@ -295,15 +309,25 @@ async function run() {
     const params = msg.params || {};
     switch (method) {
       case 'turn/started': {
-        if (params.turn?.id) activeTurnId = params.turn.id;
-        const waiters = turnStartedWaiters.splice(0);
-        for (const w of waiters) w(true);
+        activeTurnId = params.turn?.id || activeTurnId || 'active';
+        if (turnStartedWaiters.length > 0) {
+          const waiters = turnStartedWaiters.splice(0);
+          for (const w of waiters) w(true);
+        } else {
+          unseenTurnStarted = true;
+        }
         break;
       }
       case 'turn/completed': {
         activeTurnId = null;
-        const waiters = turnCompletedWaiters.splice(0);
-        for (const w of waiters) w.resolve(params.turn || { status: 'completed', items: [] });
+        unseenTurnStarted = false;
+        const turnPayload = params.turn || { status: 'completed', items: [] };
+        if (turnCompletedWaiters.length > 0) {
+          const waiters = turnCompletedWaiters.splice(0);
+          for (const w of waiters) w.resolve(turnPayload);
+        } else {
+          completedTurnsQueue.push(turnPayload);
+        }
         break;
       }
       case 'item/completed': {
@@ -499,7 +523,7 @@ async function run() {
       );
 
       const startTurnWithPrompt = async (text) => {
-        const turnDonePromise = waitForTurnCompleted();
+        unseenTurnStarted = false;
         const startRes = await request('turn/start', {
           threadId,
           input: [{ type: 'text', text, text_elements: [] }],
@@ -510,8 +534,10 @@ async function run() {
           ...(cfg.model ? { model: cfg.model } : {}),
           ...(cfg.effort ? { effort: cfg.effort } : {}),
         });
-        if (startRes?.turn?.id) activeTurnId = startRes.turn.id;
-        return turnDonePromise;
+        if (startRes?.turn?.id && !activeTurnId && completedTurnsQueue.length === 0) {
+          activeTurnId = startRes.turn.id;
+        }
+        return waitForTurnCompleted();
       };
 
       const maxGoalTurns = Math.max(1, Number(goalCfg.maxContinuationTurns || 8));

@@ -113,7 +113,8 @@ $workerHome = Join-Path $HOME '.codex-worker'
 if (-not $OutDir) { $OutDir = Join-Path $workerHome 'runs' }
 $quotaStateFile = Join-Path $workerHome 'quota-state.json'
 New-Item -ItemType Directory -Force -Path $workerHome | Out-Null
-$runDir = Join-Path $OutDir ("run-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$runSuffix = [guid]::NewGuid().ToString('N').Substring(0, 6)
+$runDir = Join-Path $OutDir ("run-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-p$PID-$runSuffix")
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
 
 # ---- Safety guardrails BEFORE spawning Codex ----
