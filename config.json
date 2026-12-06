@@ -4,5 +4,19 @@
   "timeout_minutes": 90,
   "max_retries": 2,
   "quota_guard_percent": 98,
-  "on_quota_exhausted": "takeover"
+  "on_quota_exhausted": "takeover",
+  "approval_mode": "antigravity-auto",
+  "approval": {
+    "on_uncertain": "decline",
+    "allow_write_outside_workdir": false,
+    "allow_git_push": false,
+    "allow_network_hosts": [],
+    "extra_allow_patterns": [],
+    "extra_deny_patterns": []
+  },
+  "goal": {
+    "default_token_budget": null,
+    "max_continuation_turns": 8,
+    "auto_turn_grace_ms": 3000
+  }
 }

@@ -1,10 +1,17 @@
 # CodexWorker
 
-一个面向 **Google Antigravity** 的技能（Skill）：由 Antigravity 大模型担任**指挥官与监工**（拆解定位、写精准任务单、跑测试验收、打回返工），把耗费大量上下文 token 的读代码、改代码、调试工作交给本地 **OpenAI Codex CLI (`codex exec`)** 执行。
+一个面向 **Google Antigravity** 的技能（Skill）：由 Antigravity 大模型担任**指挥官与监工**（拆解定位、写精准任务单、控制 Goal、把关权限审批、跑测试验收、打回返工），把耗费大量上下文 token 的读代码、改代码、调试工作交给本地 **OpenAI Codex CLI** 执行（全程纯本地 Codex CLI，不依赖也不启动 Codex Desktop App）。
 
 ## 核心特性
 
-- **省 Token 监工流**：`run-codex.ps1` 屏蔽冗长执行过程，仅返回精简报告（状态、`session_id`、token 消耗、配额快照、`baseline`、Codex 最终回复、`git status` / `diff --stat`）。
+- **省 Token 监工流**：`run-codex.ps1` 屏蔽冗长执行过程，仅返回精简报告（状态、执行引擎、权限审核摘要、Goal 状态、`session_id`、token 消耗、配额快照、`baseline`、Codex 最终回复、`git status` / `diff --stat`）。
+- **Codex CLI Goal 模式（持久目标闭环）**：
+  - 通过 Codex CLI 内置无头 stdio JSON-RPC（`codex app-server --stdio`）原生调用 `thread/goal/set|get|clear`，支持 `-Goal` / `-GoalFile`、`-GoalTokenBudget`、`-MaxGoalTurns` 与 `-GoalAction set|get|pause|resume|clear`。
+  - 自动跟踪 `active` / `complete` / `blocked` / `budgetLimited` / `usageLimited` / `paused` 状态并在单轮未结束时自动续推。
+- **三档权限审核机制（默认反重力自动审核）**：
+  - **`antigravity-auto`（默认）**：由 `scripts/approval-reviewer.mjs` 在反重力侧实时自动评估命令、文件写入、额外权限与联网请求——工作区安全开发/测试命令自动放行，破坏性命令/敏感凭据/未授权越界与 `git push` 自动拦截，并输出审计日志 `approvals.jsonl`；传 `-OnUncertain pause` 可在模糊请求时暂停交由主 Agent 研判。
+  - **`codex-auto`**：交由 Codex CLI 内置 Guardian 自动审核（`--approve-for-me` / `approvals_reviewer=auto_review`）。
+  - **`none`（无审核模式，强制用户授权）**：彻底跳过审批与沙箱，必须提前取得用户明确允许并同时传入 `-ApprovalMode none -UserApprovedNoReview`，否则脚本会在启动 Codex 前直接拦截（退出码 `16`）。
 - **精准指挥 GPT-6.2 Sol / Astra**：
   - 默认 `gpt-6.2-sol` + `xhigh`（可在 `config.json` 修改），复杂跨模块攻坚可切 `gpt-6.2-astra` + `max`。
   - 采用 XML 分块任务单（含 `<review_criteria>` 前置审查标准）与自动注入的反懒惰执行铁律（`resources/guardrails.md`）。
@@ -18,7 +25,7 @@
 
 ## 安装与使用
 
-1. **安装并登录 Codex CLI**
+1. **安装并登录 Codex CLI（需 Node.js）**
    ```bash
    npm install -g @openai/codex
    codex login
@@ -27,15 +34,38 @@
    ```powershell
    git clone https://github.com/864326082/CodexWorker.git "$HOME\.gemini\config\skills\codex-worker"
    ```
-3. **在 Antigravity 中触发**
-   直接说：“让 Codex 干活：……”、“交给 Codex 实现 ……”，或“用子代理模式让 Codex 处理 ……”。
+3. **在 Antigravity 中触发 / 手动调用示例**
+   - 直接说：“让 Codex 干活：……”、“用 Codex Goal 模式完成 …… 并跑通全量测试”。
+   - PowerShell 手动调用示例：
+     ```powershell
+     # 默认反重力自动审核 + Goal 模式
+     pwsh -NoProfile -File .\scripts\run-codex.ps1 -WorkDir D:\MyProject -TaskFile .\task.md -Goal "Complete feature X and pass npm test" -GoalTokenBudget 120000
+
+     # 查看或清除已有会话的 Goal
+     pwsh -NoProfile -File .\scripts\run-codex.ps1 -WorkDir D:\MyProject -SessionId <id> -GoalAction get
+     pwsh -NoProfile -File .\scripts\run-codex.ps1 -WorkDir D:\MyProject -SessionId <id> -GoalAction clear
+
+     # 无审核模式（必须先征得用户同意）
+     pwsh -NoProfile -File .\scripts\run-codex.ps1 -WorkDir D:\MyProject -TaskFile .\task.md -ApprovalMode none -UserApprovedNoReview
+     ```
+
+## 测试
+
+```powershell
+node --test tests/approval-reviewer.test.mjs tests/codex-cli-runner.test.mjs
+pwsh -NoProfile -File tests/run-codex-guardrails.test.ps1
+```
 
 ## 目录结构
 
-- `SKILL.md` — 技能主指令（指挥、验收、返工、中断接手与双层子代理工作流）
-- `config.json` — 默认模型、思考程度、超时、重试与配额守卫阈值
-- `scripts/run-codex.ps1` — PowerShell 调度与报告包装脚本
-- `resources/task-template.md` — XML 结构化任务单模板
+- `SKILL.md` — 技能主指令（指挥、Goal 模式、权限审核、验收、返工、中断接手与双层子代理工作流）
+- `config.json` — 默认模型、思考程度、审批策略、Goal 参数、超时、重试与配额守卫阈值
+- `scripts/run-codex.ps1` — PowerShell 调度、安全门控与紧凑报告包装脚本
+- `scripts/codex-cli-runner.mjs` — Codex CLI 无头 stdio JSON-RPC 驱动器（纯本地 Codex CLI，支持 Goal 与实时权限回调）
+- `scripts/approval-reviewer.mjs` — 反重力侧权限自动审核策略引擎
+- `resources/task-template.md` — XML 结构化单轮任务单模板
+- `resources/goal-template.md` — XML 结构化 Goal 模式任务单模板
 - `resources/guardrails.md` — 自动注入的执行铁律
 - `resources/subagents.md` — Codex 内置子代理协作规范
 - `references/gpt-6.2-sol-prompting.md` — GPT-6.2 Sol / Astra 提示词调优手册
+- `tests/` — 审批策略单测、Mock RPC 集成测试与 PowerShell 安全门控测试

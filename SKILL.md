@@ -2,17 +2,18 @@
 name: codex-worker
 description: >-
   Delegates hands-on coding work (implementing features, fixing bugs, refactoring,
-  writing tests, investigating a codebase) to the local OpenAI Codex CLI (`codex exec`),
+  writing tests, investigating a codebase) to the local OpenAI Codex CLI (`codex exec`
+  or headless `codex app-server --stdio` RPC for Goal & Antigravity auto-approval modes),
   while this agent acts as planner, dispatcher and reviewer to save its own tokens.
   Use when the user asks to let Codex do the work ("让 Codex 干活", "交给 Codex",
   "用 Codex 写", "use Codex"), or when a well-defined, sizeable coding task can be
   handed off and then verified.
 ---
 
-# Codex Worker：反重力指挥监工，Codex 干活
+# Codex Worker：反重力指挥监工，Codex CLI 干活
 
-**分工**：本 Agent 负责 拆解任务 → 写任务单 → 派发 → 验收 → 返工 / 接手兜底 → 向用户汇报；
-读代码、改代码、调试这些耗 token 的工作交给 Codex（消耗用户的 ChatGPT/Codex 额度）。
+**分工**：本 Agent 负责 拆解任务 → 写任务单 / 设定 Goal → 派发与权限把关 → 验收 → 返工 / 接手兜底 → 向用户汇报；
+读代码、改代码、调试这些耗 token 的工作交给本地 **Codex CLI**（消耗用户的 ChatGPT/Codex 额度，全程纯本地 CLI，不依赖或启动 Codex Desktop App）。
 
 省 token 的核心：**不要自己先通读代码，不要通读 Codex 的完整日志和 diff。**
 
@@ -22,6 +23,7 @@ description: >-
 
 - `codex --version`：未安装则运行 `npm i -g @openai/codex`
 - `codex login status`：未登录则请用户**在自己的终端**运行 `codex login`（需要浏览器交互，不要代办）
+- `node --version`：使用 Goal 模式或默认 `antigravity-auto` 审核模式时，需要本机有 Node.js（供 `scripts/codex-cli-runner.mjs` 驱动 Codex CLI 无头 RPC）
 
 ## 工作流程
 
@@ -32,12 +34,14 @@ GPT-6.2 系列（Sol / Astra）字面服从度极高、缺乏自发深入探索�
 2. **参考实现路径**（让 Codex 先看相邻代码再按同一风格写）。
 3. **项目实际运行的测试/构建/lint 命令**。
 
-大任务按功能边界拆成多个独立、可单独验收的小任务，依次派发（也降低超时和上下文迷失风险）。
+大任务按功能边界拆成多个独立、可单独验收的小任务，依次派发；若需要 Codex 自行在多轮实现-验证闭环中持续推进直到达到可验证终态，启用 **Codex CLI Goal 模式**。
 
 ### 2. 写精准任务单（吃满 GPT-6.2 Sol 实力）
-按 [task-template.md](./resources/task-template.md) 写成 UTF-8 XML 分块任务单，放在
-`<Artifact Directory>/scratch/codex/task-NN.md`。编写复杂任务单或返工前，建议参考 [gpt-6.2-sol-prompting.md](./references/gpt-6.2-sol-prompting.md)。
-核心技巧（来自 OpenAI 6.2 指南与 X / Reddit `r/codex` 实战总结）：
+- 单轮明确任务：按 [task-template.md](./resources/task-template.md) 写成 UTF-8 XML 分块任务单，放在 `<Artifact Directory>/scratch/codex/task-NN.md`。
+- 长程闭环目标（Goal 模式）：按 [goal-template.md](./resources/goal-template.md) 编写，提炼 `<goal_objective>` 传给 `-Goal`（或独立文件 `-GoalFile`），完整任务单传给 `-TaskFile`。
+- 编写复杂任务单或返工前，建议参考 [gpt-6.2-sol-prompting.md](./references/gpt-6.2-sol-prompting.md)。
+
+核心技巧：
 - **XML 分块 + 前置审查标准（`<review_criteria>`）**：别像保姆一样逐行微操步骤，也别给模糊大词；直接给出精准坐标与“监工 Code Review 会重点查什么”，匹配 `xhigh` 推理深度。
 - **别对思维与代码写“尽量简短”**：GPT-6.2 默认已很精简，只在 `<final_response_format>` 限制汇报篇幅，不要压抑它的正常实现与排查深度。
 - **点明必须复用的既有模块 + 精准测试范围**：写出可复用的辅助类/连接池路径防重复造轮子；明确只为关键逻辑与回归点补测试，防止刷冗余单测。
@@ -46,20 +50,54 @@ GPT-6.2 系列（Sol / Astra）字面服从度极高、缺乏自发深入探索�
 - 脚本派发新任务时会自动在 `task.md` 末尾附加 [guardrails.md](./resources/guardrails.md) 中的反懒惰执行铁律（如需禁用可传 `-NoGuardrails`）。
 
 ### 3. 派发
-```
+```powershell
 pwsh -NoProfile -File "$HOME\.gemini\config\skills\codex-worker\scripts\run-codex.ps1" -TaskFile "<task-NN.md>" -WorkDir "<项目目录>" -OutDir "<Artifact Directory>/scratch/codex"
 ```
 - 如工具存在 `BypassSandbox` 参数则设 `true`，否则直接执行。
 - 小任务：`WaitMsBeforeAsync: 10000`。大任务：`WaitMsBeforeAsync: 500` +
   `NotificationTimeoutSeconds: 1800`，然后**结束本轮等待完成通知，不要轮询**。
 
+#### 3.1 Codex CLI Goal 模式（持久目标闭环）
+仅使用本地 Codex CLI（通过无头 `codex app-server --stdio` RPC 驱动，绝不启动 Codex Desktop App）：
+- **什么时候用 Goal**：需要跨多步自主迭代、验证、修错直到达成明确客观终点（例如“修完所有模块并让全量测试与 lint 通过”）；简单 1～2 文件小改不需要开 Goal。
+- **开启方式**：传 `-Goal "<可验证目标>"` 或 `-GoalFile "<goal.md>"`，可选配 `-GoalTokenBudget <tokens>` 与 `-MaxGoalTurns <轮数>`（默认读取 `config.json` 中 `8` 轮）。
+- **控制既有 Goal 会话**：
+  - 查看状态：`-GoalAction get -SessionId <id>`
+  - 暂停：`-GoalAction pause -SessionId <id>`
+  - 续跑：`-GoalAction resume -SessionId <id>`（可附带新 `-TaskFile`）
+  - 清除：`-GoalAction clear -SessionId <id>`
+
+#### 3.2 权限审核模式（默认反重力自动审核 + 可选无审核模式）
+当 Codex CLI 在执行期间请求命令执行、越界文件写入、额外权限或联网审批时，支持三种模式（默认 `antigravity-auto`）：
+
+1. **`-ApprovalMode antigravity-auto`（默认，推荐）**
+   - 由反重力侧审核引擎（`scripts/approval-reviewer.mjs`）拦截并实时自动评估 Codex CLI 的每条权限请求，并将每笔裁决写入 `approvals.jsonl` 与报告摘要：
+     - **自动放行**：工作区（及 `-AddDir`）内的常规读取、搜索、构建、测试、格式化、安全 `git` 查询/暂存操作、工作区内文件修改。
+     - **直接拦截**：破坏性系统/磁盘命令（如 `rm -rf /`、`Format-Volume`、`diskpart`、`curl|sh`）、`git push --force`/`reset --hard`/`clean -fdx`、敏感凭据访问（`~/.ssh`、`~/.aws`、`~/.codex/auth.json`）、未授权联网/`git push`、`read-only` 沙箱下的写操作。
+     - **模糊/越界请求处理（`-OnUncertain`）**：默认 `decline`（拒绝该动作并让 Codex 在边界内继续尝试）；如希望由反重力主 Agent 人工研判后再放行，传 `-OnUncertain pause`——脚本会暂停当前 turn 并返回退出码 `15`（`needs_approval`）及 `pending-approval.json`，本 Agent 研判后可通过 `-SessionId <id>` 配合 `-AllowCommandPattern` / `-AddDir` / `-Network` 续跑。
+2. **`-ApprovalMode codex-auto`**
+   - 交由 Codex CLI 内置 Guardian 自动审核（`codex exec --approve-for-me` 或 `approvals_reviewer=auto_review`），适合无需反重力侧审计日志的普通 `codex exec` 场景。
+3. **`-ApprovalMode none`（无审核模式 — 必须先征得用户同意）**
+   - 对应彻底跳过所有权限确认与沙箱隔离（`approvalPolicy = never` + `danger-full-access`，或在 `codex exec` 中使用 `--dangerously-bypass-approvals-and-sandbox`）。
+   - **强制前置授权铁律**：**严禁本 Agent 私自启用无审核模式**；必须先向用户说明风险（跳过全部命令/文件审批与沙箱保护）及作用目录，**获得用户明确允许后**，方可同时传入 `-ApprovalMode none -UserApprovedNoReview`（未传 `-UserApprovedNoReview` 时脚本会直接拒绝启动 Codex 并返回退出码 `16`）。
+
+#### 参数一览
+
 | 参数 | 说明 |
 |---|---|
-| `-Sandbox read-only` | 纯调研 / 审查 / 出方案，不允许改文件 |
-| `-Sandbox workspace-write` | 默认，可写 `-WorkDir` |
+| `-Sandbox read-only \| workspace-write \| danger-full-access` | 沙箱级别（默认 `workspace-write`；`danger-full-access` 必须配合 `-ApprovalMode none -UserApprovedNoReview`） |
+| `-ApprovalMode antigravity-auto \| codex-auto \| none` | 权限审核模式（默认读 `config.json` 为 `antigravity-auto`） |
+| `-UserApprovedNoReview` | 仅当用户明确同意后才可与 `-ApprovalMode none` 联用 |
+| `-OnUncertain decline \| pause` | `antigravity-auto` 遇到模糊/越界请求时的策略（默认 `decline`） |
+| `-AllowCommandPattern <regex[]>` | 本次额外允许的安全命令正则（仍受硬拦截红线约束） |
+| `-AddDir <dir[]>` | 允许额外读写的目录列表 |
+| `-Goal <text>` / `-GoalFile <path>` | 启用 Codex CLI Goal 模式并设置持久目标 |
+| `-GoalTokenBudget <n>` | Goal token 预算上限 |
+| `-GoalAction set\|get\|pause\|resume\|clear` | 控制已有 Goal 会话（`get`/`pause`/`clear` 需配合 `-SessionId`） |
+| `-MaxGoalTurns <n>` | Goal 模式单次运行最大续跑轮数（默认 `8`） |
 | `-Subagents` | 开启 Codex 内置并行子代理（注入 `resources/subagents.md` 协作规范） |
-| `-Worktree` | 透传 `codex exec --worktree`，在 Codex 托管的独立 Git worktree 中运行 |
-| `-SessionId <id>` | 续接已有 Codex 会话（返工、追问） |
+| `-Worktree` | 透传 `codex exec --worktree`（仅限 `codex exec` 模式；Goal / `antigravity-auto` 请先手动建 worktree 再传 `-WorkDir`） |
+| `-SessionId <id>` | 续接已有 Codex 会话（返工、追问、Goal 控制） |
 | `-Network` | 允许 Codex 联网（如安装依赖），仅在需要时使用 |
 | `-Model <name>` | 本次覆盖 Codex 模型 |
 | `-Effort <level>` | 本次覆盖思考程度：`low` `medium` `high` `xhigh` `max` `ultra` |
@@ -71,26 +109,24 @@ pwsh -NoProfile -File "$HOME\.gemini\config\skills\codex-worker\scripts\run-code
 | `-SkipGitCheck` | 目录不是 git 仓库时使用 |
 
 **模型与思考程度**：优先级为 脚本参数 > [config.json](./config.json)（技能默认值）>
-`~/.codex/config.toml`（Codex 全局默认，与 Codex App 共用）。
+`~/.codex/config.toml`（Codex 全局默认）。
 - 默认使用 `config.json` 里的 `gpt-6.2-sol` + `xhigh`：适合明确规格的功能开发、常规修复与测试编写。
 - 复杂架构重构、跨多模块疑难 Bug 定位，或 Sol 返工 1 轮仍浮于表面时，可用 `-Model gpt-6.2-astra -Effort max` 攻坚（此时务必在任务单里写死停止线与禁止无关重构，防止 Astra 过度设计）。
 - 纯机械小改动（改名、改文案、格式化）才可主动降到 `-Effort medium` 省额度。
 - 用户要求改默认值时修改 `config.json`；可用模型列表可通过 `codex debug models` 查看。
 
-脚本输出：`status`、`exit_code`、`session_id`、Codex 配额快照、`baseline`、Codex token 用量、
-Codex 最终回复（或中断前进度）、`git status --short`、`git diff --stat`。
-完整日志在 `run_dir` 下的 `events-*.jsonl` / `stderr-*.log`，**除非排错，不要读取**。
+脚本输出：`status`、`engine`、`approval`、`session_id`、Codex 配额快照、`goal`（如有）、`baseline`、Codex token 用量、`approval review summary`（如有拦截/放行记录）、Codex 最终回复（或中断前进度）、`git status --short`、`git diff --stat`。
+完整日志在 `run_dir` 下的 `events-*.jsonl` / `stderr-*.log` / `approvals.jsonl`，**除非排错或审计需要，不要通读完整日志**。
 
 ### 4. 验收（由浅入深，足够判断即停）
-1. 读脚本报告：结果、改动文件是否越界（对照任务单的修改范围）。
+1. 读脚本报告：结果、审批摘要（确认没有异常拒绝导致功能残缺）、改动文件是否越界（对照任务单的修改范围）。
 2. **自己运行验收命令**（测试 / 构建 / lint）。这一步不能省，不能只信 Codex 自述。
-3. 只对风险点抽查：`git diff -- <具体文件>`。改动小，或涉及安全、数据、
-   公共接口时，才看完整 diff。
+3. 只对风险点抽查：`git diff -- <具体文件>`。改动小，或涉及安全、数据、公共接口时，才看完整 diff。
 
 ### 5. 返工
 如果 Codex 漏改调用方、留了 TODO 或没真跑测试，先检查原任务单是否写得过于笼统。
 写 `feedback-NN.md`：补齐漏掉的文件路径/边界条件 + 具体问题（附失败命令和关键报错）+ 期望结果 + 验收命令，
-然后用 `-SessionId <上次的 session_id>` 续接派发。
+然后用 `-SessionId <上次的 session_id>` 续接派发（Goal 会话续跑可配合 `-GoalAction resume`）。
 最多返工 3 轮，仍不合格就停止，向用户说明情况，询问是自己接手还是调整方案。
 
 ### 6. 中断与额度耗尽处理（兜底机制）
@@ -99,11 +135,17 @@ Codex 最终回复（或中断前进度）、`git status --short`、`git diff --
 
 | `status` (退出码) | 含义 | 本 Agent 应对规则 |
 |---|---|---|
-| `ok` (`0`) | 正常完成 | 进入第 4 步验收 |
+| `ok` (`0`) | 正常完成（或 Goal 已达成） | 进入第 4 步验收 |
+| `goal_paused` (`0`) | Goal 已按指令暂停 | 向用户汇报当前进度，待指示后用 `-GoalAction resume -SessionId <id>` 继续 |
 | `quota_exhausted` (`10`) | 5h / 周额度用完（含运行前预检直接拦截，或中途撞上限） | **不要换模型，不要重试**。直接进入**“监工接手”**流程（见下），并在回复里明确告知用户 Codex 额度已用尽及预计重置时间、改由本 Agent 接手完成 |
-| `transient` (`12`) / `interrupted` (`14`) | 网络断流、服务端 5xx、意外中断 | 脚本已自动用原 `session_id` 退避重跑了最多 `max_retries` 次。若仍失败：先看进展——若已做出大半，由本 Agent 接手收尾；若刚起步且只是网络抖动，可询问用户稍后再派还是直接接手 |
-| `timeout` (`13`) | 超过 `timeout_minutes`（脚本已强杀整个 Codex 进程树） | 先看 `baseline` diff 与 `todo_list`：若接近完成（如只差收尾或跑测试），由本 Agent 接手收尾；若任务过大导致超时，把剩余目标拆小再派，或接手完成。禁止原封不动重跑同一超大任务 |
 | `auth` (`11`) | 未登录或登录失效 | **不要接手也不要重试**。立刻停下来，请用户在自己的终端执行 `codex login`，保留 `session_id` 和当前 `baseline` 待登录后再继续 |
+| `transient` (`12`) / `interrupted` (`14`) | 网络断流、服务端 5xx、意外中断 | 脚本已自动用原 `session_id` 退避重跑了最多 `max_retries` 次。若仍失败：先看进展——若已做出大半，由本 Agent 接手收尾；若刚起步且只是网络抖动，可询问用户稍后再派还是直接接手 |
+| `timeout` (`13`) | 超过 `timeout_minutes`（脚本已强杀整个 Codex 进程树） | 先看 `baseline` diff 与进度：若接近完成（如只差收尾或跑测试），由本 Agent 接手收尾；若任务过大导致超时，把剩余目标拆小再派，或接手完成。禁止原封不动重跑同一超大任务 |
+| `needs_approval` (`15`) | `-OnUncertain pause` 触发，有模糊或越界权限请求等待主 Agent 研判 | 读取报告中的 `pending approval`（或 `pending-approval.json`）：安全则用 `-SessionId <id>` 配合 `-AllowCommandPattern` / `-AddDir` / `-Network` 续跑；高危需全放行则先询问用户，获准后再启用 `-ApprovalMode none -UserApprovedNoReview`；不可接受则驳回或由本 Agent 接手 |
+| `approval_required` (`16`) | 尝试启用 `-ApprovalMode none` 或 `danger-full-access`，但缺少 `-UserApprovedNoReview` | **禁止绕过**。先向用户清晰说明无审核模式的风险与范围并征求同意，获得明确允许后再带 `-UserApprovedNoReview` 重新派发 |
+| `goal_blocked` (`17`) | Codex 判定 Goal 阻塞无法继续 | 读错误/最后回复定位阻塞原因（缺依赖/需求矛盾/权限受限），解决阻塞后用 `-SessionId` 续跑或询问用户 |
+| `goal_budget_limited` (`18`) | Goal 达到 `-GoalTokenBudget` 预算上限 | 评估当前进度：接近完成则由本 Agent 接手收尾，或向用户确认是否调高预算后继续 |
+| `goal_max_turns` (`19`) | 达到 `-MaxGoalTurns` 轮数上限仍未完结 | 检查进展与测试缺口：决定是调大 `-MaxGoalTurns` 续接、补充更明确的任务单，还是由本 Agent 接手收尾 |
 | `failed` (`1`) | 参数、模型或配置错误 | 读报告中的 `errors` 或 `stderr` 末尾 20 行：如果是调用参数问题（如缺 `-SkipGitCheck`）修好后重派；否则排错或向用户说明 |
 
 #### 监工接手（Takeover）流程
@@ -116,7 +158,7 @@ Codex 最终回复（或中断前进度）、`git status --short`、`git diff --
 4. 完成后同样跑完整验收命令再向用户汇报（同时附上本次 Codex 已消耗的 token / 遗留 `session_id` / 重置时间）。
 
 ### 7. 汇报
-告诉用户：完成了什么、验收结果、改动文件、session_id（以及如发生中断/接手，说明原因和接手处理结果）、遗留风险。
+告诉用户：完成了什么、验收结果、改动文件、session_id（以及如发生中断/接手、Goal 状态变更、或权限审核拦截/放行情况，说明原因与处理结果）、遗留风险。
 不要替用户 commit，除非用户要求。
 
 ## 子代理并行模式（快速完成大任务）
@@ -148,7 +190,6 @@ Codex 最终回复（或中断前进度）、`git status --short`、`git diff --
 
 ## 规则
 - 同一目录同一时间只允许一个 Codex 写任务；Codex 运行期间，本 Agent 不修改该目录。
-- 需要并行时，先用 `git worktree add ../<repo>-<task> -b <branch>` 建立独立工作区，
-  分别作为 `-WorkDir`，验收后再合并。
-- 禁止使用 `--dangerously-bypass-approvals-and-sandbox`。
+- 需要并行时，先用 `git worktree add ../<repo>-<task> -b <branch>` 建立独立工作区，分别作为 `-WorkDir`，验收后再合并。
+- **未经用户明确许可，严禁使用 `-ApprovalMode none`、`--dangerously-bypass-approvals-and-sandbox` 或 `-Sandbox danger-full-access`**；使用前必须先向用户说明风险并取得同意，且传入 `-UserApprovedNoReview`。
 - 用户明确只想让本 Agent 自己做的任务，不要派给 Codex。

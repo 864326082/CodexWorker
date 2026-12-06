@@ -1,32 +1,48 @@
 ﻿<#
 .SYNOPSIS
-  Delegate a task to the local Codex CLI (`codex exec`) and print a compact report for the
-  supervising agent: status, session id, quota, baseline, Codex's final message, git changes.
+  Delegate a task to the local Codex CLI (`codex exec` or `codex app-server --stdio` RPC) and print a
+  compact report for the supervising agent: status, engine, approval summary, goal state, session
+  id, quota, baseline, Codex's final message, and git changes. (Pure local Codex CLI; never launches
+  Codex Desktop App.)
 
-  Robustness features:
-    - Quota pre-check (reads ~/.codex/sessions + local quota-state.json) -> refuses immediately
-      without wasting time/requests when quota is already exhausted.
-    - Git baseline snapshot before Codex touches anything (git diff <baseline> = Codex's changes),
-      plus newly created untracked files tracking.
-    - Watchdog timeout that kills the whole Codex process tree (`taskkill /T /F`).
-    - Failure classification: ok / quota_exhausted / auth / transient / interrupted / timeout / failed.
-    - Automatic resume of the same session on transient / interrupted failures.
-    - Progress summary (todo list, touched files, last message) so the supervisor can take over cleanly.
+  Capabilities:
+    - Codex CLI Goal mode (-Goal / -GoalFile / -GoalAction / -GoalTokenBudget / -MaxGoalTurns) via
+      Codex CLI's headless stdio JSON-RPC subcommand (`thread/goal/set|get|clear`).
+    - Antigravity-side automatic approval review (-ApprovalMode antigravity-auto, default) via
+      `scripts/codex-cli-runner.mjs` + `scripts/approval-reviewer.mjs` with audit trail (`approvals.jsonl`).
+    - Codex built-in Guardian review (-ApprovalMode codex-auto).
+    - User-gated no-review mode (-ApprovalMode none -UserApprovedNoReview), blocked with exit code 16
+      unless explicit user confirmation is supplied.
+    - Quota pre-check, Git baseline snapshot, watchdog process-tree kill, and auto-resume on
+      transient/interrupted failures.
 
-  Exit codes: 0 ok, 10 quota_exhausted, 11 auth, 12 transient, 13 timeout, 14 interrupted, 1 failed.
+  Exit codes:
+    0 ok / goal_paused, 10 quota_exhausted, 11 auth, 12 transient, 13 timeout, 14 interrupted,
+    15 needs_approval, 16 approval_required, 17 goal_blocked, 18 goal_budget_limited,
+    19 goal_max_turns, 1 failed.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$TaskFile,
+    [string]$TaskFile,
     [Parameter(Mandatory)][string]$WorkDir,
     [string]$OutDir,
     [string]$SessionId,
-    [ValidateSet('read-only', 'workspace-write')][string]$Sandbox = 'workspace-write',
+    [ValidateSet('read-only', 'workspace-write', 'danger-full-access')][string]$Sandbox = 'workspace-write',
     [string]$Model,
     [ValidateSet('low', 'medium', 'high', 'xhigh', 'max', 'ultra')][string]$Effort,
     [double]$TimeoutMinutes = 0,
     [int]$MaxRetries = -1,
     [double]$QuotaGuardPercent = 0,
+    [ValidateSet('antigravity-auto', 'codex-auto', 'none')][string]$ApprovalMode,
+    [switch]$UserApprovedNoReview,
+    [ValidateSet('decline', 'pause')][string]$OnUncertain,
+    [string[]]$AllowCommandPattern,
+    [string[]]$AddDir,
+    [string]$Goal,
+    [string]$GoalFile,
+    [long]$GoalTokenBudget = 0,
+    [ValidateSet('set', 'get', 'pause', 'resume', 'clear')][string]$GoalAction,
+    [int]$MaxGoalTurns = 0,
     [switch]$Network,
     [switch]$Subagents,
     [switch]$Worktree,
@@ -41,51 +57,161 @@ $OutputEncoding = $utf8
 [Console]::InputEncoding = $utf8
 [Console]::OutputEncoding = $utf8
 
+# ---- Settings: script params > <skill>/config.json > built-in defaults / ~/.codex/config.toml ----
+$cfg = $null
+$skillRoot = Split-Path -Parent $PSScriptRoot
+$cfgPath = Join-Path $skillRoot 'config.json'
+if (Test-Path -LiteralPath $cfgPath) {
+    $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding utf8 | ConvertFrom-Json
+}
+if (-not $Model -and $cfg -and $cfg.model) { $Model = $cfg.model }
+if (-not $Effort -and $cfg -and $cfg.effort) { $Effort = $cfg.effort }
+if ($TimeoutMinutes -le 0) { $TimeoutMinutes = if ($cfg -and $cfg.timeout_minutes) { [double]$cfg.timeout_minutes } else { 90 } }
+if ($MaxRetries -lt 0) { $MaxRetries = if ($cfg -and $null -ne $cfg.max_retries) { [int]$cfg.max_retries } else { 2 } }
+if ($QuotaGuardPercent -le 0) { $QuotaGuardPercent = if ($cfg -and $cfg.quota_guard_percent) { [double]$cfg.quota_guard_percent } else { 98 } }
+if (-not $ApprovalMode) {
+    $ApprovalMode = if ($cfg -and $cfg.approval_mode) { [string]$cfg.approval_mode } else { 'antigravity-auto' }
+}
+
+$cfgApproval = if ($cfg -and $cfg.approval) { $cfg.approval } else { $null }
+if (-not $OnUncertain) {
+    $OnUncertain = if ($cfgApproval -and $cfgApproval.on_uncertain) { [string]$cfgApproval.on_uncertain } else { 'decline' }
+}
+$allowWriteOutside = if ($cfgApproval -and $null -ne $cfgApproval.allow_write_outside_workdir) { [bool]$cfgApproval.allow_write_outside_workdir } else { $false }
+$allowGitPush = if ($cfgApproval -and $null -ne $cfgApproval.allow_git_push) { [bool]$cfgApproval.allow_git_push } else { $false }
+$allowNetworkHosts = if ($cfgApproval -and $cfgApproval.allow_network_hosts) { @($cfgApproval.allow_network_hosts) } else { @() }
+$extraAllowPatterns = if ($cfgApproval -and $cfgApproval.extra_allow_patterns) { @($cfgApproval.extra_allow_patterns) } else { @() }
+if ($AllowCommandPattern) { $extraAllowPatterns = @($extraAllowPatterns) + @($AllowCommandPattern) }
+$extraDenyPatterns = if ($cfgApproval -and $cfgApproval.extra_deny_patterns) { @($cfgApproval.extra_deny_patterns) } else { @() }
+
+$cfgGoal = if ($cfg -and $cfg.goal) { $cfg.goal } else { $null }
+if ($GoalTokenBudget -le 0 -and $cfgGoal -and $null -ne $cfgGoal.default_token_budget) {
+    $GoalTokenBudget = [long]$cfgGoal.default_token_budget
+}
+if ($MaxGoalTurns -le 0) {
+    $MaxGoalTurns = if ($cfgGoal -and $cfgGoal.max_continuation_turns) { [int]$cfgGoal.max_continuation_turns } else { 8 }
+}
+$autoTurnGraceMs = if ($cfgGoal -and $null -ne $cfgGoal.auto_turn_grace_ms) { [int]$cfgGoal.auto_turn_grace_ms } else { 3000 }
+
+if ($GoalFile) {
+    $resolvedGoalFile = (Resolve-Path -LiteralPath $GoalFile).Path
+    $Goal = (Get-Content -LiteralPath $resolvedGoalFile -Raw -Encoding utf8).Trim()
+}
+
+$isGoalControlOnly = $GoalAction -in 'get', 'pause', 'clear'
+$isGoalMode = [bool]($Goal -or $GoalAction)
+
+$WorkDir = (Resolve-Path -LiteralPath $WorkDir).Path
+$resolvedAddDirs = @()
+if ($AddDir) {
+    foreach ($d in $AddDir) {
+        if ($d) { $resolvedAddDirs += (Resolve-Path -LiteralPath $d).Path }
+    }
+}
+
+$workerHome = Join-Path $HOME '.codex-worker'
+if (-not $OutDir) { $OutDir = Join-Path $workerHome 'runs' }
+$quotaStateFile = Join-Path $workerHome 'quota-state.json'
+New-Item -ItemType Directory -Force -Path $workerHome | Out-Null
+$runDir = Join-Path $OutDir ("run-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+
+# ---- Safety guardrails BEFORE spawning Codex ----
+if (-not $isGoalControlOnly -and ($ApprovalMode -eq 'none' -or $Sandbox -eq 'danger-full-access')) {
+    if (-not ($ApprovalMode -eq 'none' -and $UserApprovedNoReview.IsPresent)) {
+        $blockMsg = 'Unreviewed mode (-ApprovalMode none / -Sandbox danger-full-access) requires explicit user permission first. Ask the user for permission, then re-run with -ApprovalMode none -UserApprovedNoReview.'
+        @{
+            status = 'approval_required'
+            stage  = 'safety_gate'
+            reason = $blockMsg
+        } | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $runDir 'status.json') -Encoding utf8
+        Write-Output '=== codex-worker report ==='
+        Write-Output 'status    : approval_required (Codex was NOT started)'
+        Write-Output "reason    : $blockMsg"
+        Write-Output "run_dir   : $runDir"
+        exit 16
+    }
+}
+
+if ($isGoalControlOnly -and -not $SessionId) {
+    Write-Output 'status    : failed'
+    Write-Output "ERROR: -SessionId is required when using -GoalAction $GoalAction"
+    exit 1
+}
+
+if (-not $isGoalControlOnly -and -not $TaskFile -and -not $Goal -and -not ($GoalAction -eq 'resume' -and $SessionId)) {
+    Write-Output 'status    : failed'
+    Write-Output 'ERROR: Either -TaskFile or -Goal/-GoalFile is required (unless using -GoalAction get|pause|clear).'
+    exit 1
+}
+
+if ($Worktree -and ($isGoalMode -or $ApprovalMode -eq 'antigravity-auto')) {
+    Write-Output 'status    : failed'
+    Write-Output 'ERROR: -Worktree is only supported with codex exec mode. For Goal or antigravity-auto mode, create a git worktree first (git worktree add ...) and pass it as -WorkDir.'
+    exit 1
+}
+
 $codexCmd = Get-Command codex.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $codexCmd) {
+    $codexCmd = Get-Command codex -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+}
 if (-not $codexCmd) {
     Write-Output 'status    : failed'
     Write-Output 'ERROR: codex CLI not found. Install with: npm i -g @openai/codex'
     exit 1
 }
 
-$WorkDir = (Resolve-Path -LiteralPath $WorkDir).Path
-$TaskFile = (Resolve-Path -LiteralPath $TaskFile).Path
-
-# ---- Settings: script params > <skill>/config.json > built-in defaults / ~/.codex/config.toml ----
-$cfg = $null
-$cfgPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'config.json'
-if (Test-Path -LiteralPath $cfgPath) { $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding utf8 | ConvertFrom-Json }
-if (-not $Model -and $cfg.model) { $Model = $cfg.model }
-if (-not $Effort -and $cfg.effort) { $Effort = $cfg.effort }
-if ($TimeoutMinutes -le 0) { $TimeoutMinutes = if ($cfg.timeout_minutes) { [double]$cfg.timeout_minutes } else { 90 } }
-if ($MaxRetries -lt 0) { $MaxRetries = if ($null -ne $cfg.max_retries) { [int]$cfg.max_retries } else { 2 } }
-if ($QuotaGuardPercent -le 0) { $QuotaGuardPercent = if ($cfg.quota_guard_percent) { [double]$cfg.quota_guard_percent } else { 98 } }
-
-$workerHome = Join-Path $HOME '.codex-worker'
-if (-not $OutDir) { $OutDir = Join-Path $workerHome 'runs' }
-$quotaStateFile = Join-Path $workerHome 'quota-state.json'
-New-Item -ItemType Directory -Force -Path $workerHome | Out-Null
-
-$runDir = Join-Path $OutDir ("run-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-$lastMsg = Join-Path $runDir 'last-message.md'
-$taskCopy = Join-Path $runDir 'task.md'
-$taskText = Get-Content -LiteralPath $TaskFile -Raw -Encoding utf8
-$guardPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'resources\guardrails.md'
-$subagentsPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'resources\subagents.md'
-if (-not $SessionId) {
-    if ($Subagents -and (Test-Path -LiteralPath $subagentsPath)) {
-        $subText = (Get-Content -LiteralPath $subagentsPath -Raw -Encoding utf8).Trim()
-        if ($subText) { $taskText = $taskText.TrimEnd() + "`n`n---`n" + $subText + "`n" }
+$useAppServer = $isGoalMode -or ($ApprovalMode -eq 'antigravity-auto')
+$nodeCmd = $null
+$runnerScript = Join-Path $PSScriptRoot 'codex-cli-runner.mjs'
+if ($useAppServer) {
+    $nodeCmd = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $nodeCmd) {
+        $nodeCmd = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     }
-    if (-not $NoGuardrails -and (Test-Path -LiteralPath $guardPath)) {
-        $guardText = (Get-Content -LiteralPath $guardPath -Raw -Encoding utf8).Trim()
-        if ($guardText) { $taskText = $taskText.TrimEnd() + "`n`n---`n" + $guardText + "`n" }
+    if (-not $nodeCmd) {
+        Write-Output 'status    : failed'
+        Write-Output 'ERROR: node.exe not found; Node.js is required for Goal mode and antigravity-auto approval review.'
+        exit 1
+    }
+    if (-not (Test-Path -LiteralPath $runnerScript)) {
+        Write-Output 'status    : failed'
+        Write-Output "ERROR: App runner script not found at $runnerScript"
+        exit 1
     }
 }
-[IO.File]::WriteAllText($taskCopy, $taskText, $utf8)
+
+$lastMsg = Join-Path $runDir 'last-message.md'
+$taskCopy = Join-Path $runDir 'task.md'
+$approvalsFile = Join-Path $runDir 'approvals.jsonl'
+$pendingApprovalFile = Join-Path $runDir 'pending-approval.json'
 $continueFile = Join-Path $runDir 'continue.md'
-[IO.File]::WriteAllText($continueFile, "上一次执行意外中断了。请先用 git status / git diff 检查当前已有的改动，再继续完成原任务，不要重复已完成的部分。最终回复格式与原任务要求一致。", $utf8)
+
+if (-not $isGoalControlOnly) {
+    if ($TaskFile) {
+        $TaskFile = (Resolve-Path -LiteralPath $TaskFile).Path
+        $taskText = Get-Content -LiteralPath $TaskFile -Raw -Encoding utf8
+    } elseif ($Goal) {
+        $taskText = $Goal
+    } else {
+        $taskText = '继续推进当前 Goal：先检查当前工作区进度与未完成事项，完成剩余实现与验证，然后更新 Goal 状态。'
+    }
+
+    $guardPath = Join-Path $skillRoot 'resources\guardrails.md'
+    $subagentsPath = Join-Path $skillRoot 'resources\subagents.md'
+    if (-not $SessionId) {
+        if ($Subagents -and (Test-Path -LiteralPath $subagentsPath)) {
+            $subText = (Get-Content -LiteralPath $subagentsPath -Raw -Encoding utf8).Trim()
+            if ($subText) { $taskText = $taskText.TrimEnd() + "`n`n---`n" + $subText + "`n" }
+        }
+        if (-not $NoGuardrails -and (Test-Path -LiteralPath $guardPath)) {
+            $guardText = (Get-Content -LiteralPath $guardPath -Raw -Encoding utf8).Trim()
+            if ($guardText) { $taskText = $taskText.TrimEnd() + "`n`n---`n" + $guardText + "`n" }
+        }
+    }
+    [IO.File]::WriteAllText($taskCopy, $taskText, $utf8)
+    [IO.File]::WriteAllText($continueFile, "上一次执行意外中断了。请先用 git status / git diff 检查当前已有的改动，再继续完成原任务，不要重复已完成的部分。最终回复格式与原任务要求一致。", $utf8)
+}
 
 # ---------------------------------- helpers ----------------------------------
 $sessionsRoot = Join-Path $HOME '.codex\sessions'
@@ -138,7 +264,7 @@ function Parse-UnlockUnix([string]$Message, [DateTimeOffset]$RefTime, $RlFallbac
             $cand = [datetime]::new($RefTime.Year, $RefTime.Month, $RefTime.Day, $t.Hour, $t.Minute, 0)
             $dto = [DateTimeOffset]::new($cand, $RefTime.Offset)
             if ($dto -le $RefTime) { $dto = $dto.AddDays(1) }
-            return $dto.AddSeconds(60).ToUnixTimeSeconds()  # +60s grace margin
+            return $dto.AddSeconds(60).ToUnixTimeSeconds()
         } catch {}
     }
     if ($Message -match '(?i)try again in\s+(.+?)(?:\.|$)') {
@@ -153,7 +279,7 @@ function Parse-UnlockUnix([string]$Message, [DateTimeOffset]$RefTime, $RlFallbac
         $r = [long]$RlFallback.primary.resets_at
         if ($r -gt $RefTime.ToUnixTimeSeconds()) { return $r + 30 }
     }
-    $RefTime.ToUnixTimeSeconds() + 300  # conservative 5-min fallback if time string wasn't parseable
+    $RefTime.ToUnixTimeSeconds() + 300
 }
 
 function Get-RecentQuotaSnapshot {
@@ -162,13 +288,11 @@ function Get-RecentQuotaSnapshot {
     $latestErr = $null; $latestOkTime = [DateTimeOffset]::MinValue
 
     foreach ($f in $files) {
-        # Rate limits with actual window data (skip empty primary=null/secondary=null stubs)
         $rlHit = Get-LatestValidRateLimits $f.FullName
         if ($rlHit) {
             $t = Parse-Timestamp $rlHit.Timestamp $f.LastWriteTime
             if ($t -gt $bestRlTime) { $bestRl = $rlHit.RateLimits; $bestRlTime = $t }
         }
-        # Most recent explicit usage limit failure across sessions (covers Codex App too)
         $errMatch = Select-String -LiteralPath $f.FullName -Pattern 'usage_limit_exceeded' -SimpleMatch | Select-Object -Last 1
         if ($errMatch) {
             try {
@@ -179,7 +303,6 @@ function Get-RecentQuotaSnapshot {
                 }
             } catch {}
         }
-        # Most recent actual successful model response
         $okMatch = Select-String -LiteralPath $f.FullName -Pattern '"last_agent_message":' -SimpleMatch | Select-Object -Last 1
         if ($okMatch) {
             try {
@@ -218,8 +341,6 @@ function Format-Quota($Rl) {
 
 function Get-QuotaBlockReason($Snap) {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-
-    # 1. Local lock written by a previous run-codex.ps1 quota failure
     if (Test-Path -LiteralPath $quotaStateFile) {
         try {
             $st = Get-Content -LiteralPath $quotaStateFile -Raw -Encoding utf8 | ConvertFrom-Json
@@ -229,8 +350,6 @@ function Get-QuotaBlockReason($Snap) {
             }
         } catch {}
     }
-
-    # 2. Recent usage_limit_exceeded event in ~/.codex/sessions (including Codex App)
     if ($Snap.LatestLimitError -and $Snap.LatestLimitError.Time -gt $Snap.LatestOkTime) {
         $unlockUnix = Parse-UnlockUnix $Snap.LatestLimitError.Message $Snap.LatestLimitError.Time $Snap.RateLimits
         if ($now -lt $unlockUnix) {
@@ -238,8 +357,6 @@ function Get-QuotaBlockReason($Snap) {
             return "usage_limit_exceeded at $($Snap.LatestLimitError.Time.LocalDateTime.ToString('HH:mm')), resets around $r"
         }
     }
-
-    # 3. Quota percentage guard from last non-null rate_limits window
     foreach ($w in @(Get-QuotaWindows $Snap.RateLimits)) {
         if (-not $w.Expired -and $w.Used -ge $QuotaGuardPercent) {
             return "$($w.Label) quota $($w.Used)% used (>= guard $QuotaGuardPercent%), resets $($w.Reset)"
@@ -267,18 +384,100 @@ function Join-CliArgs([string[]]$Items) {
     ($Items | ForEach-Object { if ($_ -eq '' -or $_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
 }
 
+function Limit([string]$s, [int]$n) {
+    if (-not $s) { return '' }
+    if ($s.Length -gt $n) { $s.Substring(0, $n) + ' ...' } else { $s }
+}
+
+function Format-GoalLine($g) {
+    if (-not $g) { return $null }
+    $budget = if ($g.tokenBudget) { "$($g.tokensUsed)/$($g.tokenBudget)" } else { "$($g.tokensUsed)/unlimited" }
+    $obj = Limit ([string]$g.objective) 120
+    return "status=$($g.status) | tokens=$budget | time=$($g.timeUsedSeconds)s | objective=$obj"
+}
+
 function Invoke-CodexAttempt([string[]]$CliArgs, [string]$PromptFile, [int]$N) {
     $ev = Join-Path $runDir "events-$N.jsonl"
     $er = Join-Path $runDir "stderr-$N.log"
     $p = Start-Process -FilePath $codexCmd.Source -ArgumentList (Join-CliArgs $CliArgs) -WorkingDirectory $WorkDir `
         -RedirectStandardInput $PromptFile -RedirectStandardOutput $ev -RedirectStandardError $er -NoNewWindow -PassThru
-    $null = $p.Handle  # cache handle so ExitCode is available later
+    $null = $p.Handle
     $timedOut = -not $p.WaitForExit([int]($TimeoutMinutes * 60 * 1000))
     if ($timedOut) {
         & taskkill.exe /PID $p.Id /T /F *> $null
         $null = $p.WaitForExit(15000)
     }
     [pscustomobject]@{ ExitCode = $(if ($timedOut) { -1 } else { $p.ExitCode }); TimedOut = $timedOut; Events = $ev; Stderr = $er }
+}
+
+function Invoke-AppRunnerAttempt([string]$Tag, [string]$PromptFile, [string]$ThreadId) {
+    $ev = Join-Path $runDir "events-$Tag.jsonl"
+    $er = Join-Path $runDir "stderr-$Tag.log"
+    $inJson = Join-Path $runDir "runner-input-$Tag.json"
+    $outJson = Join-Path $runDir "runner-result-$Tag.json"
+
+    $payload = @{
+        codexBin            = $codexCmd.Source
+        workDir             = $WorkDir
+        runDir              = $runDir
+        eventsFile          = $ev
+        stderrFile          = $er
+        lastMessageFile     = $lastMsg
+        approvalsFile       = $approvalsFile
+        pendingApprovalFile = $pendingApprovalFile
+        resultFile          = $outJson
+        sessionId           = if ($ThreadId) { $ThreadId } else { $null }
+        promptFile          = if ($PromptFile) { $PromptFile } else { $null }
+        model               = if ($Model) { $Model } else { $null }
+        effort              = if ($Effort) { $Effort } else { $null }
+        sandbox             = $Sandbox
+        approvalMode        = $ApprovalMode
+        allowNetwork        = [bool]$Network
+        allowedExtraDirs    = @($resolvedAddDirs)
+        timeoutMinutes      = $TimeoutMinutes
+        approvalPolicyConfig = @{
+            onUncertain             = $OnUncertain
+            allowWriteOutsideWorkdir = $allowWriteOutside
+            allowGitPush            = $allowGitPush
+            allowNetworkHosts       = @($allowNetworkHosts)
+            extraAllowPatterns      = @($extraAllowPatterns)
+            extraDenyPatterns       = @($extraDenyPatterns)
+        }
+        goal                = @{
+            enabled              = [bool]$isGoalMode
+            action               = if ($GoalAction) { $GoalAction } else { $null }
+            objective            = if ($Goal) { $Goal } else { $null }
+            tokenBudget          = if ($GoalTokenBudget -gt 0) { [long]$GoalTokenBudget } else { $null }
+            maxContinuationTurns = [int]$MaxGoalTurns
+            autoTurnGraceMs      = [int]$autoTurnGraceMs
+        }
+    }
+    [IO.File]::WriteAllText($inJson, ($payload | ConvertTo-Json -Depth 10), $utf8)
+
+    $runnerOut = Join-Path $runDir "runner-stdout-$Tag.log"
+    $runnerErr = Join-Path $runDir "runner-stderr-$Tag.log"
+    $argStr = Join-CliArgs @($runnerScript, '--config', $inJson)
+    $p = Start-Process -FilePath $nodeCmd.Source -ArgumentList $argStr -WorkingDirectory $WorkDir `
+        -RedirectStandardOutput $runnerOut -RedirectStandardError $runnerErr -NoNewWindow -PassThru
+    $null = $p.Handle
+    $psTimeoutMs = [int](($TimeoutMinutes + 1) * 60 * 1000)
+    $timedOut = -not $p.WaitForExit($psTimeoutMs)
+    if ($timedOut) {
+        & taskkill.exe /PID $p.Id /T /F *> $null
+        $null = $p.WaitForExit(15000)
+    }
+    $resObj = $null
+    if (Test-Path -LiteralPath $outJson) {
+        try { $resObj = Get-Content -LiteralPath $outJson -Raw -Encoding utf8 | ConvertFrom-Json } catch {}
+    }
+    [pscustomobject]@{
+        ExitCode = $(if ($timedOut) { -1 } else { $p.ExitCode })
+        TimedOut = $timedOut
+        Events   = $ev
+        Stderr   = $er
+        RunnerErr = $runnerErr
+        Result   = $resObj
+    }
 }
 
 function Read-Events([string]$Path) {
@@ -322,6 +521,31 @@ function Get-Status($Attempt, $Parsed, $Rl) {
     'failed'
 }
 
+# ---------------------------------- goal control-only path ----------------------------------
+if ($isGoalControlOnly) {
+    $att = Invoke-AppRunnerAttempt 'goal' $null $SessionId
+    $res = $att.Result
+    $gStatus = if ($res -and $res.status) { [string]$res.status } else { 'failed' }
+    $gLine = if ($res) { Format-GoalLine $res.goal } else { $null }
+
+    @{ status = $gStatus; engine = 'codex-cli-rpc'; session_id = $SessionId; goal = if ($res) { $res.goal } else { $null }; run_dir = $runDir } |
+        ConvertTo-Json -Depth 10 | Set-Content (Join-Path $runDir 'status.json') -Encoding utf8
+
+    Write-Output '=== codex-worker report ==='
+    Write-Output "status    : $gStatus"
+    Write-Output 'engine    : codex-cli-rpc'
+    Write-Output "session_id: $SessionId"
+    if ($gLine) { Write-Output "goal      : $gLine" }
+    elseif ($GoalAction -eq 'clear') { Write-Output 'goal      : (cleared)' }
+    else { Write-Output 'goal      : (none)' }
+    Write-Output "run_dir   : $runDir"
+    if ($gStatus -ne 'ok' -and $res -and $res.errors) {
+        Write-Output '--- errors ---'
+        $res.errors | ForEach-Object { Write-Output ('- ' + (Limit $_ 300)) }
+    }
+    if ($gStatus -eq 'ok') { exit 0 } else { exit 1 }
+}
+
 # ---------------------------------- pre-check ----------------------------------
 $snap = Get-RecentQuotaSnapshot
 $blockReason = Get-QuotaBlockReason $snap
@@ -350,6 +574,7 @@ if ($inGit) {
 }
 
 # ---------------------------------- run loop ----------------------------------
+$engineLabel = if ($useAppServer) { 'codex-cli-rpc' } else { 'codex-exec' }
 $opts = @('--json', '-o', $lastMsg)
 if ($Model) { $opts += @('-m', $Model) }
 if ($Effort) { $opts += @('-c', "model_reasoning_effort=$Effort") }
@@ -364,35 +589,109 @@ $status = $null
 $parsedAll = @()
 $tokIn = 0; $tokCached = 0; $tokOut = 0
 $rl = $null
+$latestGoal = $null
+$approvalsSummary = $null
+$pendingApproval = $null
+$lastAtt = $null
+
 while ($true) {
     $attemptNo++
     $prompt = if ($attemptNo -eq 1) { $taskCopy } else { $continueFile }
-    if (-not $thread) {
-        $prompt = $taskCopy
-        $cliArgs = @('exec', '-C', $WorkDir, '-s', $Sandbox) + $opts + @('-')
+
+    if ($useAppServer) {
+        $att = Invoke-AppRunnerAttempt "$attemptNo" $prompt $thread
+        $lastAtt = $att
+        $res = $att.Result
+
+        $errList = [Collections.Generic.List[string]]::new()
+        $msgList = [Collections.Generic.List[string]]::new()
+        $fileList = [Collections.Generic.List[string]]::new()
+        $todoList = $null
+        if ($res) {
+            if ($res.thread_id) { $thread = [string]$res.thread_id }
+            if ($res.tokens) {
+                $tokIn += [long]$res.tokens.input_tokens
+                $tokCached += [long]$res.tokens.cached_input_tokens
+                $tokOut += [long]$res.tokens.output_tokens
+            }
+            if ($res.errors) { foreach ($e in $res.errors) { $errList.Add([string]$e) } }
+            if ($res.last_message) { $msgList.Add([string]$res.last_message) }
+            if ($res.files) { foreach ($f in $res.files) { $fileList.Add([string]$f) } }
+            if ($res.todo) { $todoList = $res.todo }
+            if ($res.goal) { $latestGoal = $res.goal }
+            if ($res.approvals) { $approvalsSummary = $res.approvals }
+            if ($res.pending_approval) { $pendingApproval = $res.pending_approval }
+        } else {
+            if (Test-Path -LiteralPath $att.RunnerErr) {
+                $re = Get-Content -LiteralPath $att.RunnerErr -Tail 20 -Encoding utf8 -ErrorAction SilentlyContinue
+                if ($re) { $errList.Add(($re -join "`n")) }
+            }
+        }
+        $parsedAll += [pscustomobject]@{
+            Thread    = $thread
+            Errors    = $errList
+            Messages  = $msgList
+            Todo      = $todoList
+            Files     = $fileList
+            Completed = ($res -and $res.status -in 'ok', 'goal_paused')
+        }
+
+        $rlFile = if ($thread) { (Find-SessionFiles "*$thread*.jsonl" 3 | Select-Object -First 1).FullName } else { $null }
+        $rlHit = Get-LatestValidRateLimits $rlFile
+        $rl = if ($rlHit) { $rlHit.RateLimits } else { $null }
+
+        $status = if ($att.TimedOut) { 'timeout' } elseif ($res -and $res.status) { [string]$res.status } else { 'failed' }
     } else {
-        # `exec resume` has no -C / -s flags: sandbox via config, cwd via -WorkingDirectory.
-        $cliArgs = @('exec', 'resume') + $opts + @('-c', "sandbox_mode=$Sandbox", $thread, '-')
+        if (-not $thread) {
+            $prompt = $taskCopy
+            $execArgs = @('exec', '-C', $WorkDir)
+            if ($ApprovalMode -eq 'none') {
+                $execArgs += '--dangerously-bypass-approvals-and-sandbox'
+            } elseif ($ApprovalMode -eq 'codex-auto') {
+                if ($Sandbox -eq 'workspace-write') {
+                    $execArgs += '--approve-for-me'
+                } else {
+                    $execArgs += @('-s', $Sandbox, '-c', 'approval_policy=on-request', '-c', 'approvals_reviewer=auto_review')
+                }
+            } else {
+                $execArgs += @('-s', $Sandbox)
+            }
+            foreach ($ad in $resolvedAddDirs) { $execArgs += @('--add-dir', $ad) }
+            $cliArgs = $execArgs + $opts + @('-')
+        } else {
+            $resumeArgs = @('exec', 'resume')
+            if ($ApprovalMode -eq 'none') {
+                $resumeArgs += '--dangerously-bypass-approvals-and-sandbox'
+            } elseif ($ApprovalMode -eq 'codex-auto') {
+                $resumeArgs += @('-c', "sandbox_mode=$Sandbox", '-c', 'approval_policy=on-request', '-c', 'approvals_reviewer=auto_review')
+            } else {
+                $resumeArgs += @('-c', "sandbox_mode=$Sandbox")
+            }
+            $cliArgs = $resumeArgs + $opts + @($thread, '-')
+        }
+        $att = Invoke-CodexAttempt $cliArgs $prompt $attemptNo
+        $lastAtt = $att
+        $parsed = Read-Events $att.Events
+        $parsedAll += $parsed
+        if ($parsed.Thread) { $thread = $parsed.Thread }
+        if ($parsed.Usage) { $tokIn += $parsed.Usage.input_tokens; $tokCached += $parsed.Usage.cached_input_tokens; $tokOut += $parsed.Usage.output_tokens }
+        $rlFile = if ($thread) { (Find-SessionFiles "*$thread*.jsonl" 3 | Select-Object -First 1).FullName } else { $null }
+        $rlHit = Get-LatestValidRateLimits $rlFile
+        $rl = if ($rlHit) { $rlHit.RateLimits } else { $null }
+        $status = Get-Status $att $parsed $rl
     }
-    $att = Invoke-CodexAttempt $cliArgs $prompt $attemptNo
-    $parsed = Read-Events $att.Events
-    $parsedAll += $parsed
-    if ($parsed.Thread) { $thread = $parsed.Thread }
-    if ($parsed.Usage) { $tokIn += $parsed.Usage.input_tokens; $tokCached += $parsed.Usage.cached_input_tokens; $tokOut += $parsed.Usage.output_tokens }
-    $rlFile = if ($thread) { (Find-SessionFiles "*$thread*.jsonl" 3 | Select-Object -First 1).FullName } else { $null }
-    $rlHit = Get-LatestValidRateLimits $rlFile
-    $rl = if ($rlHit) { $rlHit.RateLimits } else { $null }
-    $status = Get-Status $att $parsed $rl
+
     if ($status -in 'transient', 'interrupted' -and $attemptNo -le $MaxRetries) {
         Start-Sleep -Seconds (30 * $attemptNo * $attemptNo)
         continue
     }
     break
 }
+
 $elapsed = [int]((Get-Date) - $started).TotalSeconds
 if (-not $rl) { $rl = $snap.RateLimits }
 
-if ($status -eq 'ok') { Clear-QuotaLock }
+if ($status -in 'ok', 'goal_paused') { Clear-QuotaLock }
 elseif ($status -eq 'quota_exhausted') {
     $firstErr = ($parsedAll | ForEach-Object { $_.Errors } | Where-Object { $_ } | Select-Object -Last 1)
     Save-QuotaLock 'quota_exhausted during run' ([string]$firstErr) $rl
@@ -404,23 +703,54 @@ if ($inGit) {
     $newUntracked = @($untrackedAfter | Where-Object { $_ -notin $untrackedBefore })
 }
 
-@{ status = $status; session_id = $thread; baseline = $baseline; new_files = $newUntracked; attempts = $attemptNo; run_dir = $runDir } |
-    ConvertTo-Json | Set-Content (Join-Path $runDir 'status.json') -Encoding utf8
+$statusPayload = @{
+    status        = $status
+    engine        = $engineLabel
+    approval_mode = $ApprovalMode
+    session_id    = $thread
+    baseline      = $baseline
+    new_files     = $newUntracked
+    attempts      = $attemptNo
+    run_dir       = $runDir
+}
+if ($latestGoal) { $statusPayload.goal = $latestGoal }
+if ($approvalsSummary) { $statusPayload.approvals_summary = $approvalsSummary }
+$statusPayload | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $runDir 'status.json') -Encoding utf8
 
 # ---------------------------------- report ----------------------------------
-function Limit([string]$s, [int]$n) { if ($s.Length -gt $n) { $s.Substring(0, $n) + ' ...' } else { $s } }
-
 Write-Output '=== codex-worker report ==='
 Write-Output "status    : $status"
+Write-Output "engine    : $engineLabel"
+Write-Output "approval  : $ApprovalMode (on_uncertain=$OnUncertain)"
 Write-Output "session_id: $thread"
-Write-Output ("model     : {0} / effort={1}{2}" -f $(if ($Model) { $Model } else { '(codex default)' }), $(if ($Effort) { $Effort } else { '(codex default)' }), $(if ($Subagents) { ' [subagents=on]' } else { '' }))
+Write-Output ("model     : {0} / effort={1}{2}{3}" -f $(if ($Model) { $Model } else { '(codex default)' }), $(if ($Effort) { $Effort } else { '(codex default)' }), $(if ($Subagents) { ' [subagents=on]' } else { '' }), $(if ($isGoalMode) { ' [goal=on]' } else { '' }))
 Write-Output "attempts  : $attemptNo   elapsed_s: $elapsed"
 Write-Output "quota     : $(Format-Quota $rl)"
+$gLine = Format-GoalLine $latestGoal
+if ($gLine) { Write-Output "goal      : $gLine" }
 if ($baseline) { Write-Output "baseline  : $baseline   (git diff $baseline = tracked changes made by Codex in this run)" }
 Write-Output "run_dir   : $runDir"
 if ($tokIn) { Write-Output "codex_tokens: input=$tokIn cached=$tokCached output=$tokOut" }
 
-if ($status -eq 'ok') {
+if ($approvalsSummary -and $approvalsSummary.total -gt 0) {
+    Write-Output '--- approval review summary ---'
+    Write-Output ("total={0} approved={1} partial={2} denied={3} paused={4}" -f $approvalsSummary.total, $approvalsSummary.approved, $approvalsSummary.partial_approved, $approvalsSummary.denied, $approvalsSummary.paused)
+    foreach ($it in @($approvalsSummary.items | Select-Object -First 15)) {
+        Write-Output ("- [{0}/{1}] {2} -> {3}" -f $it.outcome, $it.riskLevel, (Limit $it.summary 100), (Limit $it.reason 120))
+    }
+    Write-Output "log: $approvalsFile"
+}
+
+if ($status -eq 'needs_approval' -and $pendingApproval) {
+    Write-Output '--- pending approval (requires supervisor decision) ---'
+    Write-Output "method  : $($pendingApproval.method)"
+    Write-Output "risk    : $($pendingApproval.riskLevel)"
+    Write-Output "summary : $($pendingApproval.summary)"
+    Write-Output "reason  : $($pendingApproval.reason)"
+    Write-Output "file    : $pendingApprovalFile"
+}
+
+if ($status -in 'ok', 'goal_paused') {
     Write-Output '--- codex final message ---'
     if ((Test-Path -LiteralPath $lastMsg) -and (Get-Item -LiteralPath $lastMsg).Length -gt 0) {
         Get-Content -LiteralPath $lastMsg -Raw -Encoding utf8
@@ -430,9 +760,9 @@ if ($status -eq 'ok') {
     if ($errs) {
         Write-Output '--- errors ---'
         $errs | ForEach-Object { Write-Output ('- ' + (Limit $_ 300)) }
-    } else {
+    } elseif ($lastAtt -and (Test-Path -LiteralPath $lastAtt.Stderr)) {
         Write-Output '--- stderr (last 20 lines of final attempt) ---'
-        Get-Content -LiteralPath $att.Stderr -Tail 20 -Encoding utf8 -ErrorAction SilentlyContinue
+        Get-Content -LiteralPath $lastAtt.Stderr -Tail 20 -Encoding utf8 -ErrorAction SilentlyContinue
     }
     Write-Output '--- progress before stopping (for takeover) ---'
     $todo = ($parsedAll | Where-Object { $_.Todo } | Select-Object -Last 1).Todo
@@ -440,7 +770,7 @@ if ($status -eq 'ok') {
     $files = @($parsedAll | ForEach-Object { $_.Files } | Select-Object -Unique)
     if ($files) { Write-Output 'files touched:'; $files | Select-Object -First 40 | ForEach-Object { Write-Output "  $_" } }
     if ($newUntracked) { Write-Output 'new untracked files:'; $newUntracked | Select-Object -First 40 | ForEach-Object { Write-Output "  $_" } }
-    $lastAgentMsg = ($parsedAll | ForEach-Object { $_.Messages } | Select-Object -Last 1)
+    $lastAgentMsg = ($parsedAll | ForEach-Object { $_.Messages } | Where-Object { $_ } | Select-Object -Last 1)
     if ($lastAgentMsg) { Write-Output ('last codex message: ' + (Limit $lastAgentMsg 800)) }
     if (-not $todo -and -not $files -and -not $newUntracked -and -not $lastAgentMsg) { Write-Output '(no progress recorded)' }
 }
@@ -452,5 +782,19 @@ if ($inGit) {
     git -C $WorkDir diff --stat | Select-Object -Last 40
 }
 
-$code = switch ($status) { 'ok' { 0 } 'quota_exhausted' { 10 } 'auth' { 11 } 'transient' { 12 } 'timeout' { 13 } 'interrupted' { 14 } default { 1 } }
+$code = switch ($status) {
+    'ok'                  { 0 }
+    'goal_paused'         { 0 }
+    'quota_exhausted'     { 10 }
+    'auth'                { 11 }
+    'transient'           { 12 }
+    'timeout'             { 13 }
+    'interrupted'         { 14 }
+    'needs_approval'      { 15 }
+    'approval_required'   { 16 }
+    'goal_blocked'        { 17 }
+    'goal_budget_limited' { 18 }
+    'goal_max_turns'      { 19 }
+    default               { 1 }
+}
 exit $code
