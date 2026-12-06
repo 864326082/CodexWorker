@@ -367,6 +367,51 @@ async function run() {
         latestGoal = null;
         break;
       }
+      case 'item/autoApprovalReview/completed': {
+        const review = params.review || {};
+        const action = params.action || {};
+        const reviewStatus = review.status || 'unknown';
+        const outcome = reviewStatus === 'approved' ? 'approve' : 'deny';
+        const riskLevel = review.riskLevel || 'medium';
+        const reason = review.rationale || `Codex Guardian: ${reviewStatus}`;
+        const summary = action.command
+          ? `guardian command: ${String(action.command).slice(0, 120)}`
+          : action.server
+            ? `guardian mcp: ${action.server}/${action.toolName || ''}`
+            : `guardian ${action.type || 'action'}`;
+
+        approvalStats.total++;
+        if (outcome === 'approve') approvalStats.approved++;
+        else approvalStats.denied++;
+
+        if (approvalStats.items.length < 30) {
+          approvalStats.items.push({
+            method: 'item/autoApprovalReview/completed',
+            outcome,
+            riskLevel,
+            summary,
+            reason,
+          });
+        }
+
+        if (cfg.approvalsFile) {
+          const record = {
+            timestamp: new Date().toISOString(),
+            method: 'item/autoApprovalReview/completed',
+            reviewer: 'codex-guardian',
+            decisionSource: params.decisionSource || null,
+            reviewId: params.reviewId || null,
+            outcome,
+            riskLevel,
+            reason,
+            summary,
+            action,
+            review,
+          };
+          fs.appendFileSync(cfg.approvalsFile, JSON.stringify(record) + '\n', 'utf8');
+        }
+        break;
+      }
       case 'error': {
         if (!params.willRetry && params.error?.message) {
           errors.push(String(params.error.message));

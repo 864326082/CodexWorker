@@ -74,9 +74,9 @@ pwsh -NoProfile -File "$HOME\.gemini\config\skills\codex-worker\scripts\run-code
    - 由反重力侧审核引擎（`scripts/approval-reviewer.mjs`）拦截并实时自动评估 Codex CLI 的每条权限请求，并将每笔裁决写入 `approvals.jsonl` 与报告摘要：
      - **自动放行**：工作区（及 `-AddDir`）内的常规读取、搜索、构建、测试、格式化、安全 `git` 查询/暂存操作、工作区内文件修改。
      - **直接拦截**：破坏性系统/磁盘命令（如 `rm -rf /`、`Format-Volume`、`diskpart`、`curl|sh`）、`git push --force`/`reset --hard`/`clean -fdx`、敏感凭据访问（`~/.ssh`、`~/.aws`、`~/.codex/auth.json`）、未授权联网/`git push`、`read-only` 沙箱下的写操作。
-     - **模糊/越界请求处理（`-OnUncertain`）**：默认 `decline`（拒绝该动作并让 Codex 在边界内继续尝试）；如希望由反重力主 Agent 人工研判后再放行，传 `-OnUncertain pause`——脚本会暂停当前 turn 并返回退出码 `15`（`needs_approval`）及 `pending-approval.json`，本 Agent 研判后可通过 `-SessionId <id>` 配合 `-AllowCommandPattern` / `-AddDir` / `-Network` 续跑。
+     - **模糊/越界请求处理（`-OnUncertain`）**：默认 `decline`（拒绝该动作并让 Codex 在边界内继续尝试）；如希望由反重力主 Agent 人工研判后再放行，传 `-OnUncertain pause`——脚本会暂停当前 turn 并返回退出码 `15`（`needs_approval`）及 `pending-approval.json`，本 Agent 研判后可通过 `-SessionId <id>` 配合 `-AllowCommandPattern` / `-AllowNetworkHost` / `-AddDir` / `-Network` 续跑。
 2. **`-ApprovalMode codex-auto`**
-   - 交由 Codex CLI 内置 Guardian 自动审核（`codex exec --approve-for-me` 或 `approvals_reviewer=auto_review`），适合无需反重力侧审计日志的普通 `codex exec` 场景。
+   - 交由 Codex CLI 内置 Guardian 自动审核（`codex exec --approve-for-me` 或 `approvals_reviewer=auto_review`）；在 RPC / Goal 模式下同样会将 Guardian 审核事件（`item/autoApprovalReview/completed`）记录到 `approvals.jsonl` 并在报告汇总。
 3. **`-ApprovalMode none`（无审核模式 — 必须先征得用户同意）**
    - 对应彻底跳过所有权限确认与沙箱隔离（`approvalPolicy = never` + `danger-full-access`，或在 `codex exec` 中使用 `--dangerously-bypass-approvals-and-sandbox`）。
    - **强制前置授权铁律**：**严禁本 Agent 私自启用无审核模式**；必须先向用户说明风险（跳过全部命令/文件审批与沙箱保护）及作用目录，**获得用户明确允许后**，方可同时传入 `-ApprovalMode none -UserApprovedNoReview`（未传 `-UserApprovedNoReview` 时脚本会直接拒绝启动 Codex 并返回退出码 `16`）。
@@ -90,6 +90,7 @@ pwsh -NoProfile -File "$HOME\.gemini\config\skills\codex-worker\scripts\run-code
 | `-UserApprovedNoReview` | 仅当用户明确同意后才可与 `-ApprovalMode none` 联用 |
 | `-OnUncertain decline \| pause` | `antigravity-auto` 遇到模糊/越界请求时的策略（默认 `decline`） |
 | `-AllowCommandPattern <regex[]>` | 本次额外允许的安全命令正则（仍受硬拦截红线约束） |
+| `-AllowNetworkHost <host[]>` | 按域名最小权限放行联网审批（如 `registry.npmjs.org`、`*.pypi.org`，无需开启全网 `-Network`） |
 | `-AddDir <dir[]>` | 允许额外读写的目录列表 |
 | `-Goal <text>` / `-GoalFile <path>` | 启用 Codex CLI Goal 模式并设置持久目标 |
 | `-GoalTokenBudget <n>` | Goal token 预算上限 |

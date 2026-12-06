@@ -15,7 +15,8 @@ $tokens = $null
 $errors = $null
 $null = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
 Assert-True ($errors.Count -eq 0) ("Syntax errors in run-codex.ps1: " + (($errors | ForEach-Object { $_.Message }) -join '; '))
-Write-Output 'PASS: AST syntax check (0 errors)'
+Assert-True ((Get-Command $scriptPath).Parameters.ContainsKey('AllowNetworkHost')) 'Expected -AllowNetworkHost parameter on run-codex.ps1'
+Write-Output 'PASS: AST syntax check (0 errors) and -AllowNetworkHost parameter check'
 
 # 2. config.json parses cleanly and defaults approval_mode to antigravity-auto (not none)
 $cfg = Get-Content -LiteralPath $configPath -Raw -Encoding utf8 | ConvertFrom-Json

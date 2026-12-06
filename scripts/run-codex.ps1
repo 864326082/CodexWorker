@@ -37,6 +37,7 @@ param(
     [switch]$UserApprovedNoReview,
     [ValidateSet('decline', 'pause')][string]$OnUncertain,
     [string[]]$AllowCommandPattern,
+    [string[]]$AllowNetworkHost,
     [string[]]$AddDir,
     [string]$Goal,
     [string]$GoalFile,
@@ -80,6 +81,7 @@ if (-not $OnUncertain) {
 $allowWriteOutside = if ($cfgApproval -and $null -ne $cfgApproval.allow_write_outside_workdir) { [bool]$cfgApproval.allow_write_outside_workdir } else { $false }
 $allowGitPush = if ($cfgApproval -and $null -ne $cfgApproval.allow_git_push) { [bool]$cfgApproval.allow_git_push } else { $false }
 $allowNetworkHosts = if ($cfgApproval -and $cfgApproval.allow_network_hosts) { @($cfgApproval.allow_network_hosts) } else { @() }
+if ($AllowNetworkHost) { $allowNetworkHosts = @($allowNetworkHosts) + @($AllowNetworkHost) }
 $extraAllowPatterns = if ($cfgApproval -and $cfgApproval.extra_allow_patterns) { @($cfgApproval.extra_allow_patterns) } else { @() }
 if ($AllowCommandPattern) { $extraAllowPatterns = @($extraAllowPatterns) + @($AllowCommandPattern) }
 $extraDenyPatterns = if ($cfgApproval -and $cfgApproval.extra_deny_patterns) { @($cfgApproval.extra_deny_patterns) } else { @() }

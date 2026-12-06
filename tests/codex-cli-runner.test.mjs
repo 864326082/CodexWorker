@@ -146,6 +146,53 @@ rl.on('line', (line) => {
     send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId, status: 'inProgress', items: [] } } });
     send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId, turn: { id: turnId, status: 'inProgress', items: [] } } });
 
+    if (scenario === 'codex_auto_guardian_audit') {
+      send({
+        jsonrpc: '2.0',
+        method: 'item/autoApprovalReview/completed',
+        params: {
+          threadId,
+          turnId,
+          reviewId: 'rev-1',
+          startedAtMs: 10,
+          completedAtMs: 12,
+          decisionSource: 'agent',
+          action: { type: 'command', command: 'npm test', cwd: process.cwd(), source: 'shell' },
+          review: { status: 'approved', riskLevel: 'low', rationale: 'Safe workspace test command' },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/autoApprovalReview/completed',
+        params: {
+          threadId,
+          turnId,
+          reviewId: 'rev-2',
+          startedAtMs: 15,
+          completedAtMs: 18,
+          decisionSource: 'agent',
+          action: { type: 'command', command: 'rm -rf /etc', cwd: process.cwd(), source: 'shell' },
+          review: { status: 'denied', riskLevel: 'critical', rationale: 'Destructive root command' },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          completedAtMs: 25,
+          threadId,
+          turnId,
+          item: { type: 'agentMessage', id: 'm-g', text: 'Guardian audit test completed.' },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: { threadId, turn: { id: turnId, status: 'completed', items: [] } },
+      });
+      return;
+    }
+
     if (scenario === 'goal_auto_turn_race') {
       send({
         jsonrpc: '2.0',
@@ -397,4 +444,28 @@ test('goal_auto_turn_race catches auto turn emitted while thread/goal/get is in 
   assert.equal(result.turns_completed, 2);
   assert.equal(result.goal.status, 'complete');
   assert.equal(result.last_message, 'Auto turn completed (turnStarts=1)');
+});
+
+test('codex_auto_guardian_audit logs item/autoApprovalReview/completed notifications to approvals summary and jsonl', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-runner-guardian-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const { code, result, cfg } = await runRunner(
+    tmpDir,
+    {
+      approvalMode: 'codex-auto',
+      goal: { enabled: false },
+    },
+    'codex_auto_guardian_audit',
+  );
+  assert.equal(code, 0);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.approvals.total, 2);
+  assert.equal(result.approvals.approved, 1);
+  assert.equal(result.approvals.denied, 1);
+  const lines = fs.readFileSync(cfg.approvalsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].reviewer, 'codex-guardian');
+  assert.equal(lines[0].outcome, 'approve');
+  assert.equal(lines[1].outcome, 'deny');
 });

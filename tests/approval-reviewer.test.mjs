@@ -283,3 +283,44 @@ test('blocks pipeline, command substitution, inline interpreters, and out-of-wor
     assert.equal(ok.outcome, 'approve', `Expected approve for safe command: ${safeCmd}`);
   }
 });
+
+test('approves allowNetworkHosts exact and wildcard hosts while blocking non-allowlisted and metadata hosts', () => {
+  const policy = basePolicy({
+    allowNetwork: false,
+    allowNetworkHosts: ['registry.npmjs.org', '*.pypi.org'],
+  });
+
+  for (const allowedHost of ['registry.npmjs.org', 'files.pypi.org']) {
+    const ok = evaluateApprovalRequest(
+      'item/commandExecution/requestApproval',
+      {
+        itemId: 'n1',
+        threadId: 't1',
+        turnId: 'u1',
+        startedAtMs: 1,
+        command: `curl https://${allowedHost}/pkg`,
+        networkApprovalContext: { host: allowedHost, protocol: 'https' },
+      },
+      policy,
+    );
+    assert.equal(ok.outcome, 'approve', `Expected approve for allowlisted host: ${allowedHost}`);
+    assert.deepEqual(ok.response, { decision: 'accept' });
+  }
+
+  for (const blockedHost of ['evil.example.com', '169.254.169.254']) {
+    const denied = evaluateApprovalRequest(
+      'item/commandExecution/requestApproval',
+      {
+        itemId: 'n2',
+        threadId: 't1',
+        turnId: 'u1',
+        startedAtMs: 1,
+        command: `curl http://${blockedHost}/`,
+        networkApprovalContext: { host: blockedHost, protocol: 'http' },
+      },
+      policy,
+    );
+    assert.equal(denied.outcome, 'deny', `Expected deny for host: ${blockedHost}`);
+    assert.deepEqual(denied.response, { decision: 'decline' });
+  }
+});

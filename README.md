@@ -9,8 +9,8 @@
   - 通过 Codex CLI 内置无头 stdio JSON-RPC（`codex app-server --stdio`）原生调用 `thread/goal/set|get|clear`，支持 `-Goal` / `-GoalFile`、`-GoalTokenBudget`、`-MaxGoalTurns` 与 `-GoalAction set|get|pause|resume|clear`。
   - 自动跟踪 `active` / `complete` / `blocked` / `budgetLimited` / `usageLimited` / `paused` 状态并在单轮未结束时自动续推。
 - **三档权限审核机制（默认反重力自动审核）**：
-  - **`antigravity-auto`（默认）**：由 `scripts/approval-reviewer.mjs` 在反重力侧实时自动评估命令、文件写入、额外权限与联网请求——工作区安全开发/测试命令自动放行，破坏性命令/敏感凭据/未授权越界与 `git push` 自动拦截，并输出审计日志 `approvals.jsonl`；传 `-OnUncertain pause` 可在模糊请求时暂停交由主 Agent 研判。
-  - **`codex-auto`**：交由 Codex CLI 内置 Guardian 自动审核（`--approve-for-me` / `approvals_reviewer=auto_review`）。
+  - **`antigravity-auto`（默认）**：由 `scripts/approval-reviewer.mjs` 在反重力侧实时自动评估命令、文件写入、额外权限与联网请求——工作区安全开发/测试命令自动放行，破坏性命令/敏感凭据/未授权越界与 `git push` 自动拦截，并输出审计日志 `approvals.jsonl`；支持 `-AllowNetworkHost` 按域名最小权限放行及 `-OnUncertain pause` 暂停交由主 Agent 研判。
+  - **`codex-auto`**：交由 Codex CLI 内置 Guardian 自动审核（`--approve-for-me` / `approvals_reviewer=auto_review`），在 RPC / Goal 模式下同样汇总 Guardian 审核结果至 `approvals.jsonl` 与报告摘要。
   - **`none`（无审核模式，强制用户授权）**：彻底跳过审批与沙箱，必须提前取得用户明确允许并同时传入 `-ApprovalMode none -UserApprovedNoReview`，否则脚本会在启动 Codex 前直接拦截（退出码 `16`）。
 - **精准指挥 GPT-6.2 Sol / Astra**：
   - 默认 `gpt-6.2-sol` + `xhigh`（可在 `config.json` 修改），复杂跨模块攻坚可切 `gpt-6.2-astra` + `max`。
@@ -38,8 +38,8 @@
    - 直接说：“让 Codex 干活：……”、“用 Codex Goal 模式完成 …… 并跑通全量测试”。
    - PowerShell 手动调用示例：
      ```powershell
-     # 默认反重力自动审核 + Goal 模式
-     pwsh -NoProfile -File .\scripts\run-codex.ps1 -WorkDir D:\MyProject -TaskFile .\task.md -Goal "Complete feature X and pass npm test" -GoalTokenBudget 120000
+     # 默认反重力自动审核 + Goal 模式（可按域名最小权限放行联网）
+     pwsh -NoProfile -File .\scripts\run-codex.ps1 -WorkDir D:\MyProject -TaskFile .\task.md -Goal "Complete feature X and pass npm test" -GoalTokenBudget 120000 -AllowNetworkHost registry.npmjs.org,*.pypi.org
 
      # 查看或清除已有会话的 Goal
      pwsh -NoProfile -File .\scripts\run-codex.ps1 -WorkDir D:\MyProject -SessionId <id> -GoalAction get
