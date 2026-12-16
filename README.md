@@ -14,6 +14,7 @@
   - **`none`（无审核模式，强制用户授权）**：彻底跳过审批与沙箱，必须提前取得用户明确允许并同时传入 `-ApprovalMode none -UserApprovedNoReview`，否则脚本会在启动 Codex 前直接拦截（退出码 `16`）。
 - **精准指挥 GPT-6.2 Sol / Astra**：
   - 默认 `gpt-6.2-sol` + `xhigh`（可在 `config.json` 修改），复杂跨模块攻坚可切 `gpt-6.2-astra` + `max`。
+  - 默认模型和推理强度只用于新会话；按 `-SessionId` 续跑或自动重试恢复会话时，不会重新套用 `config.json` 的默认值。仅显式传入的 `-Model` / `-Effort` 会覆盖对应设置，两项可独立指定。原生 `codex exec resume` 的会话设置保留需 Codex CLI 0.178.0 或更新版本。
   - 采用 XML 分块任务单（含 `<review_criteria>` 前置审查标准）与自动注入的反懒惰执行铁律（`resources/guardrails.md`）。
   - 内置 `references/gpt-6.2-sol-prompting.md` 实战调优指南。
 - **双层子代理加速**：
