@@ -13,10 +13,37 @@ function Assert-True([bool]$Condition, [string]$Message) {
 # 1. PowerShell AST syntax parse check (valid on both PS 5.1 and PS 7+)
 $tokens = $null
 $errors = $null
-$null = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
 Assert-True ($errors.Count -eq 0) ("Syntax errors in run-codex.ps1: " + (($errors | ForEach-Object { $_.Message }) -join '; '))
 Assert-True ((Get-Command $scriptPath).Parameters.ContainsKey('AllowNetworkHost')) 'Expected -AllowNetworkHost parameter on run-codex.ps1'
 Write-Output 'PASS: AST syntax check (0 errors) and -AllowNetworkHost parameter check'
+
+
+# Model resolution uses config only for new sessions. Test the actual helper
+# without launching Codex or reading a real session.
+$modelHelper = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Get-AttemptModelSettings'
+}, $false)
+Assert-True ($null -ne $modelHelper) 'Expected model settings helper'
+. ([scriptblock]::Create($modelHelper.Extent.Text))
+$modelConfig = [pscustomobject]@{ model = 'configured-model'; effort = 'xhigh' }
+$fresh = Get-AttemptModelSettings '' '' '' $modelConfig
+Assert-True ($fresh.Model -eq 'configured-model' -and $fresh.Effort -eq 'xhigh') 'New sessions use config defaults'
+$freshOverride = Get-AttemptModelSettings '' 'explicit-model' '' $modelConfig
+Assert-True ($freshOverride.Model -eq 'explicit-model' -and $freshOverride.Effort -eq 'xhigh') 'A new session fills only unspecified settings from config'
+$resume = Get-AttemptModelSettings 'saved-session' '' '' $modelConfig
+Assert-True (-not $resume.Model -and -not $resume.Effort) 'Resume sends no config defaults'
+$modelOnly = Get-AttemptModelSettings 'saved-session' 'explicit-model' '' $modelConfig
+Assert-True ($modelOnly.Model -eq 'explicit-model' -and -not $modelOnly.Effort) 'Resume with model only leaves effort alone'
+$effortOnly = Get-AttemptModelSettings 'saved-session' '' 'high' $modelConfig
+Assert-True (-not $effortOnly.Model -and $effortOnly.Effort -eq 'high') 'Resume with effort only leaves model alone'
+$both = Get-AttemptModelSettings 'saved-session' 'explicit-model' 'high' $modelConfig
+Assert-True ($both.Model -eq 'explicit-model' -and $both.Effort -eq 'high') 'Resume accepts both explicit overrides'
+$noConfig = Get-AttemptModelSettings '' '' '' $null
+Assert-True (-not $noConfig.Model -and -not $noConfig.Effort) 'No configured default delegates to Codex'
+Write-Output 'PASS: fresh and resumed model/effort settings'
 
 # 2. config.json parses cleanly and defaults approval_mode to antigravity-auto (not none)
 $cfg = Get-Content -LiteralPath $configPath -Raw -Encoding utf8 | ConvertFrom-Json

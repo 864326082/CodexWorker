@@ -65,8 +65,6 @@ $cfgPath = Join-Path $skillRoot 'config.json'
 if (Test-Path -LiteralPath $cfgPath) {
     $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding utf8 | ConvertFrom-Json
 }
-if (-not $Model -and $cfg -and $cfg.model) { $Model = $cfg.model }
-if (-not $Effort -and $cfg -and $cfg.effort) { $Effort = $cfg.effort }
 if ($TimeoutMinutes -le 0) { $TimeoutMinutes = if ($cfg -and $cfg.timeout_minutes) { [double]$cfg.timeout_minutes } else { 90 } }
 if ($MaxRetries -lt 0) { $MaxRetries = if ($cfg -and $null -ne $cfg.max_retries) { [int]$cfg.max_retries } else { 2 } }
 if ($QuotaGuardPercent -le 0) { $QuotaGuardPercent = if ($cfg -and $cfg.quota_guard_percent) { [double]$cfg.quota_guard_percent } else { 98 } }
@@ -413,7 +411,16 @@ function Invoke-CodexAttempt([string[]]$CliArgs, [string]$PromptFile, [int]$N) {
     [pscustomobject]@{ ExitCode = $(if ($timedOut) { -1 } else { $p.ExitCode }); TimedOut = $timedOut; Events = $ev; Stderr = $er }
 }
 
-function Invoke-AppRunnerAttempt([string]$Tag, [string]$PromptFile, [string]$ThreadId) {
+function Get-AttemptModelSettings([string]$ThreadId, [string]$RequestedModel, [string]$RequestedEffort, $Config) {
+    # The wrapper's config defaults seed new sessions, not existing ones.
+    # Explicit parameters still apply on both initial attempts and retries.
+    [pscustomobject]@{
+        Model = if ($RequestedModel) { $RequestedModel } elseif (-not $ThreadId -and $Config) { $Config.model }
+        Effort = if ($RequestedEffort) { $RequestedEffort } elseif (-not $ThreadId -and $Config) { $Config.effort }
+    }
+}
+
+function Invoke-AppRunnerAttempt([string]$Tag, [string]$PromptFile, [string]$ThreadId, $ModelSettings) {
     $ev = Join-Path $runDir "events-$Tag.jsonl"
     $er = Join-Path $runDir "stderr-$Tag.log"
     $inJson = Join-Path $runDir "runner-input-$Tag.json"
@@ -431,8 +438,8 @@ function Invoke-AppRunnerAttempt([string]$Tag, [string]$PromptFile, [string]$Thr
         resultFile          = $outJson
         sessionId           = if ($ThreadId) { $ThreadId } else { $null }
         promptFile          = if ($PromptFile) { $PromptFile } else { $null }
-        model               = if ($Model) { $Model } else { $null }
-        effort              = if ($Effort) { $Effort } else { $null }
+        model               = $ModelSettings.Model
+        effort              = $ModelSettings.Effort
         sandbox             = $Sandbox
         approvalMode        = $ApprovalMode
         allowNetwork        = [bool]$Network
@@ -579,8 +586,6 @@ if ($inGit) {
 # ---------------------------------- run loop ----------------------------------
 $engineLabel = if ($useAppServer) { 'codex-cli-rpc' } else { 'codex-exec' }
 $opts = @('--json', '-o', $lastMsg)
-if ($Model) { $opts += @('-m', $Model) }
-if ($Effort) { $opts += @('-c', "model_reasoning_effort=$Effort") }
 if ($Worktree) { $opts += '--worktree' }
 if ($SkipGitCheck) { $opts += '--skip-git-repo-check' }
 if ($Network) { $opts += @('-c', 'sandbox_workspace_write.network_access=true') }
@@ -601,8 +606,11 @@ while ($true) {
     $attemptNo++
     $prompt = if ($attemptNo -eq 1) { $taskCopy } else { $continueFile }
 
+    $isResumeAttempt = [bool]$thread
+    $modelSettings = Get-AttemptModelSettings $thread $Model $Effort $cfg
+
     if ($useAppServer) {
-        $att = Invoke-AppRunnerAttempt "$attemptNo" $prompt $thread
+        $att = Invoke-AppRunnerAttempt "$attemptNo" $prompt $thread $modelSettings
         $lastAtt = $att
         $res = $att.Result
 
@@ -645,6 +653,9 @@ while ($true) {
 
         $status = if ($att.TimedOut) { 'timeout' } elseif ($res -and $res.status) { [string]$res.status } else { 'failed' }
     } else {
+        $attemptOpts = $opts
+        if ($modelSettings.Model) { $attemptOpts += @('-m', $modelSettings.Model) }
+        if ($modelSettings.Effort) { $attemptOpts += @('-c', "model_reasoning_effort=$($modelSettings.Effort)") }
         if (-not $thread) {
             $prompt = $taskCopy
             $execArgs = @('exec', '-C', $WorkDir)
@@ -660,7 +671,7 @@ while ($true) {
                 $execArgs += @('-s', $Sandbox)
             }
             foreach ($ad in $resolvedAddDirs) { $execArgs += @('--add-dir', $ad) }
-            $cliArgs = $execArgs + $opts + @('-')
+            $cliArgs = $execArgs + $attemptOpts + @('-')
         } else {
             $resumeArgs = @('exec', 'resume')
             if ($ApprovalMode -eq 'none') {
@@ -670,7 +681,7 @@ while ($true) {
             } else {
                 $resumeArgs += @('-c', "sandbox_mode=$Sandbox")
             }
-            $cliArgs = $resumeArgs + $opts + @($thread, '-')
+            $cliArgs = $resumeArgs + $attemptOpts + @($thread, '-')
         }
         $att = Invoke-CodexAttempt $cliArgs $prompt $attemptNo
         $lastAtt = $att
@@ -726,7 +737,8 @@ Write-Output "status    : $status"
 Write-Output "engine    : $engineLabel"
 Write-Output "approval  : $ApprovalMode (on_uncertain=$OnUncertain)"
 Write-Output "session_id: $thread"
-Write-Output ("model     : {0} / effort={1}{2}{3}" -f $(if ($Model) { $Model } else { '(codex default)' }), $(if ($Effort) { $Effort } else { '(codex default)' }), $(if ($Subagents) { ' [subagents=on]' } else { '' }), $(if ($isGoalMode) { ' [goal=on]' } else { '' }))
+$fallbackLabel = if ($isResumeAttempt) { '(session)' } else { '(codex default)' }
+Write-Output ("model     : {0} / effort={1}{2}{3}" -f $(if ($modelSettings.Model) { $modelSettings.Model } else { $fallbackLabel }), $(if ($modelSettings.Effort) { $modelSettings.Effort } else { $fallbackLabel }), $(if ($Subagents) { ' [subagents=on]' } else { '' }), $(if ($isGoalMode) { ' [goal=on]' } else { '' }))
 Write-Output "attempts  : $attemptNo   elapsed_s: $elapsed"
 Write-Output "quota     : $(Format-Quota $rl)"
 $gLine = Format-GoalLine $latestGoal
