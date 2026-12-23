@@ -45,6 +45,39 @@ $noConfig = Get-AttemptModelSettings '' '' '' $null
 Assert-True (-not $noConfig.Model -and -not $noConfig.Effort) 'No configured default delegates to Codex'
 Write-Output 'PASS: fresh and resumed model/effort settings'
 
+
+# Native 0.180.0 flags and legacy fallbacks must preserve the same settings.
+# Test the real argument builders, not a duplicate implementation.
+foreach ($name in @('Get-ExecModelArgs', 'Get-ExecReviewerArgs')) {
+    $helper = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $false)
+    Assert-True ($null -ne $helper) "Expected $name helper"
+    . ([scriptblock]::Create($helper.Extent.Text))
+}
+$native = [pscustomobject]@{ Effort = $true; ApprovalsReviewer = $true }
+$legacy = [pscustomobject]@{ Effort = $false; ApprovalsReviewer = $false }
+$effortOnlyNative = [pscustomobject]@{ Effort = $true; ApprovalsReviewer = $false }
+$reviewerOnlyNative = [pscustomobject]@{ Effort = $false; ApprovalsReviewer = $true }
+Assert-True ((@(Get-ExecModelArgs $fresh $native) -join '|') -eq '-m|configured-model|--effort|xhigh') 'New native exec uses one explicit effort flag'
+Assert-True ((@(Get-ExecModelArgs $fresh $legacy) -join '|') -eq '-m|configured-model|-c|model_reasoning_effort=xhigh') 'Old exec uses legacy effort override'
+foreach ($caps in @($native, $legacy)) {
+    Assert-True (@(Get-ExecModelArgs $resume $caps).Count -eq 0) 'Resume with no overrides omits model and effort'
+    Assert-True ((@(Get-ExecModelArgs $modelOnly $caps) -join '|') -eq '-m|explicit-model') 'Resume model only preserves effort'
+    Assert-True (@(Get-ExecModelArgs $noConfig $caps).Count -eq 0) 'No settings yields no arguments'
+}
+Assert-True ((@(Get-ExecModelArgs $effortOnly $native) -join '|') -eq '--effort|high') 'Native resume effort only preserves model'
+Assert-True ((@(Get-ExecModelArgs $effortOnly $legacy) -join '|') -eq '-c|model_reasoning_effort=high') 'Legacy resume effort only preserves model'
+Assert-True ((@(Get-ExecModelArgs $both $native) -join '|') -eq '-m|explicit-model|--effort|high') 'Native resume allows both overrides'
+Assert-True ((@(Get-ExecModelArgs $both $legacy) -join '|') -eq '-m|explicit-model|-c|model_reasoning_effort=high') 'Legacy resume allows both overrides'
+Assert-True ((@(Get-ExecModelArgs $fresh $effortOnlyNative) -join '|') -eq '-m|configured-model|--effort|xhigh') 'Capabilities are independent'
+Assert-True ((@(Get-ExecReviewerArgs $native) -join '|') -eq '-c|approval_policy=on-request|--approvals-reviewer|auto-review') 'Native reviewer preserves on-request policy'
+Assert-True ((@(Get-ExecReviewerArgs $legacy) -join '|') -eq '-c|approval_policy=on-request|-c|approvals_reviewer=auto_review') 'Legacy reviewer preserves on-request policy'
+Assert-True ((@(Get-ExecReviewerArgs $effortOnlyNative) -join '|') -eq '-c|approval_policy=on-request|-c|approvals_reviewer=auto_review') 'Missing reviewer capability falls back independently'
+Assert-True ((@(Get-ExecReviewerArgs $reviewerOnlyNative) -join '|') -eq '-c|approval_policy=on-request|--approvals-reviewer|auto-review') 'Reviewer capability is independent of effort'
+Write-Output 'PASS: native and legacy CLI args, resume inheritance, reviewer policy'
+
 # 2. config.json parses cleanly and defaults approval_mode to antigravity-auto (not none)
 $cfg = Get-Content -LiteralPath $configPath -Raw -Encoding utf8 | ConvertFrom-Json
 Assert-True ($cfg.approval_mode -eq 'antigravity-auto') "Expected config.json approval_mode=antigravity-auto, got $($cfg.approval_mode)"

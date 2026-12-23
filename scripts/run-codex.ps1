@@ -420,6 +420,54 @@ function Get-AttemptModelSettings([string]$ThreadId, [string]$RequestedModel, [s
     }
 }
 
+# Check the actual binary's command-specific help instead of assuming its version.
+# A failed or timed-out probe uses the still-supported legacy config overrides.
+# This is run once per exec/resume route, after the quota and safety gates, never
+# for the app-server transport. No prompt is submitted.
+function Get-ExecCapabilities([string]$CodexPath, [bool]$Resume, [string]$ProbeDir) {
+    $tag = if ($Resume) { 'resume' } else { 'exec' }
+    $out = Join-Path $ProbeDir "cli-help-$tag.txt"
+    $err = Join-Path $ProbeDir "cli-help-$tag.stderr.log"
+    $cap = [pscustomobject]@{ Effort = $false; ApprovalsReviewer = $false }
+    $helpArgs = if ($Resume) { @('exec', 'resume', '--help') } else { @('exec', '--help') }
+    $probe = $null
+    try {
+        $probe = Start-Process -FilePath $CodexPath -ArgumentList $helpArgs -WorkingDirectory $WorkDir `
+            -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
+        $null = $probe.Handle
+        if (-not $probe.WaitForExit(10000)) {
+            Stop-Process -Id $probe.Id -Force -ErrorAction SilentlyContinue
+            return $cap
+        }
+        if ($probe.ExitCode -ne 0) { return $cap }
+        $helpText = Get-Content -LiteralPath $out -Raw -Encoding utf8
+        $cap.Effort = $helpText -match '(?m)^\s*(?:-[a-zA-Z],\s*)?--effort(?:\s|=|$)'
+        $cap.ApprovalsReviewer = $helpText -match '(?m)^\s*(?:-[a-zA-Z],\s*)?--approvals-reviewer(?:\s|=|$)'
+    } catch {
+        # Older/unusual CLI distributions must retain the previous behavior.
+        return $cap
+    } finally {
+        if ($probe) { $probe.Dispose() }
+    }
+    $cap
+}
+
+function Get-ExecModelArgs($ModelSettings, $Capabilities) {
+    if ($ModelSettings.Model) { '-m'; $ModelSettings.Model }
+    if ($ModelSettings.Effort) {
+        if ($Capabilities.Effort) { '--effort'; $ModelSettings.Effort }
+        else { '-c'; "model_reasoning_effort=$($ModelSettings.Effort)" }
+    }
+}
+
+function Get-ExecReviewerArgs($Capabilities) {
+    # Keep the approval policy unchanged; do not combine the native reviewer
+    # flag with --approve-for-me, which already configures review and sandbox.
+    '-c'; 'approval_policy=on-request'
+    if ($Capabilities.ApprovalsReviewer) { '--approvals-reviewer'; 'auto-review' }
+    else { '-c'; 'approvals_reviewer=auto_review' }
+}
+
 function Invoke-AppRunnerAttempt([string]$Tag, [string]$PromptFile, [string]$ThreadId, $ModelSettings) {
     $ev = Join-Path $runDir "events-$Tag.jsonl"
     $er = Join-Path $runDir "stderr-$Tag.log"
@@ -601,6 +649,7 @@ $latestGoal = $null
 $approvalsSummary = $null
 $pendingApproval = $null
 $lastAtt = $null
+$execCapabilities = @{}
 
 while ($true) {
     $attemptNo++
@@ -653,9 +702,12 @@ while ($true) {
 
         $status = if ($att.TimedOut) { 'timeout' } elseif ($res -and $res.status) { [string]$res.status } else { 'failed' }
     } else {
-        $attemptOpts = $opts
-        if ($modelSettings.Model) { $attemptOpts += @('-m', $modelSettings.Model) }
-        if ($modelSettings.Effort) { $attemptOpts += @('-c', "model_reasoning_effort=$($modelSettings.Effort)") }
+        $route = if ($isResumeAttempt) { 'resume' } else { 'exec' }
+        if (-not $execCapabilities.ContainsKey($route)) {
+            $execCapabilities[$route] = Get-ExecCapabilities $codexCmd.Source $isResumeAttempt $runDir
+        }
+        $capabilities = $execCapabilities[$route]
+        $attemptOpts = $opts + @(Get-ExecModelArgs $modelSettings $capabilities)
         if (-not $thread) {
             $prompt = $taskCopy
             $execArgs = @('exec', '-C', $WorkDir)
@@ -665,7 +717,7 @@ while ($true) {
                 if ($Sandbox -eq 'workspace-write') {
                     $execArgs += '--approve-for-me'
                 } else {
-                    $execArgs += @('-s', $Sandbox, '-c', 'approval_policy=on-request', '-c', 'approvals_reviewer=auto_review')
+                    $execArgs += @('-s', $Sandbox) + @(Get-ExecReviewerArgs $capabilities)
                 }
             } else {
                 $execArgs += @('-s', $Sandbox)
@@ -677,7 +729,7 @@ while ($true) {
             if ($ApprovalMode -eq 'none') {
                 $resumeArgs += '--dangerously-bypass-approvals-and-sandbox'
             } elseif ($ApprovalMode -eq 'codex-auto') {
-                $resumeArgs += @('-c', "sandbox_mode=$Sandbox", '-c', 'approval_policy=on-request', '-c', 'approvals_reviewer=auto_review')
+                $resumeArgs += @('-c', "sandbox_mode=$Sandbox") + @(Get-ExecReviewerArgs $capabilities)
             } else {
                 $resumeArgs += @('-c', "sandbox_mode=$Sandbox")
             }
