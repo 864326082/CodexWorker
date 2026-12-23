@@ -76,7 +76,7 @@ pwsh -NoProfile -File "$HOME\.gemini\config\skills\codex-worker\scripts\run-code
      - **直接拦截**：破坏性系统/磁盘命令（如 `rm -rf /`、`Format-Volume`、`diskpart`、`curl|sh`）、`git push --force`/`reset --hard`/`clean -fdx`、敏感凭据访问（`~/.ssh`、`~/.aws`、`~/.codex/auth.json`）、未授权联网/`git push`、`read-only` 沙箱下的写操作。
      - **模糊/越界请求处理（`-OnUncertain`）**：默认 `decline`（拒绝该动作并让 Codex 在边界内继续尝试）；如希望由反重力主 Agent 人工研判后再放行，传 `-OnUncertain pause`——脚本会暂停当前 turn 并返回退出码 `15`（`needs_approval`）及 `pending-approval.json`，本 Agent 研判后可通过 `-SessionId <id>` 配合 `-AllowCommandPattern` / `-AllowNetworkHost` / `-AddDir` / `-Network` 续跑。
 2. **`-ApprovalMode codex-auto`**
-   - 交由 Codex CLI 内置 Guardian 自动审核（`codex exec --approve-for-me` 或 `approvals_reviewer=auto_review`）；在 RPC / Goal 模式下同样会将 Guardian 审核事件（`item/autoApprovalReview/completed`）记录到 `approvals.jsonl` 并在报告汇总。
+   - 交由 Codex CLI 内置 Guardian 自动审核（`codex exec --approve-for-me`、`--approvals-reviewer auto-review` 或旧版 `approvals_reviewer=auto_review`）；在 RPC / Goal 模式下同样会将 Guardian 审核事件（`item/autoApprovalReview/completed`）记录到 `approvals.jsonl` 并在报告汇总。
 3. **`-ApprovalMode none`（无审核模式 — 必须先征得用户同意）**
    - 对应彻底跳过所有权限确认与沙箱隔离（`approvalPolicy = never` + `danger-full-access`，或在 `codex exec` 中使用 `--dangerously-bypass-approvals-and-sandbox`）。
    - **强制前置授权铁律**：**严禁本 Agent 私自启用无审核模式**；必须先向用户说明风险（跳过全部命令/文件审批与沙箱保护）及作用目录，**获得用户明确允许后**，方可同时传入 `-ApprovalMode none -UserApprovedNoReview`（未传 `-UserApprovedNoReview` 时脚本会直接拒绝启动 Codex 并返回退出码 `16`）。
@@ -101,7 +101,7 @@ pwsh -NoProfile -File "$HOME\.gemini\config\skills\codex-worker\scripts\run-code
 | `-SessionId <id>` | 续接已有 Codex 会话（返工、追问、Goal 控制） |
 | `-Network` | 允许 Codex 联网（如安装依赖），仅在需要时使用 |
 | `-Model <name>` | 本次覆盖 Codex 模型 |
-| `-Effort <level>` | 本次覆盖思考程度：`low` `medium` `high` `xhigh` `max` `ultra` |
+| `-Effort <level>` | 本次覆盖思考程度：`low` `medium` `high` `xhigh` `max` `ultra`；CLI 0.180.0+ 支持时自动用原生 `--effort`，旧版兼容 `-c`；续跑未传则继承会话设置 |
 | `-TimeoutMinutes <n>` | 单次尝试看门狗超时（默认读取 config.json，90 分钟） |
 | `-MaxRetries <n>` | 网络/意外中断自动 resume 重试次数（默认 2） |
 | `-QuotaGuardPercent <n>` | 预检配额阈值百分比（默认 98，超出则拒绝启动） |

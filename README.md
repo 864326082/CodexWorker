@@ -10,11 +10,12 @@
   - 自动跟踪 `active` / `complete` / `blocked` / `budgetLimited` / `usageLimited` / `paused` 状态并在单轮未结束时自动续推。
 - **三档权限审核机制（默认反重力自动审核）**：
   - **`antigravity-auto`（默认）**：由 `scripts/approval-reviewer.mjs` 在反重力侧实时自动评估命令、文件写入、额外权限与联网请求——工作区安全开发/测试命令自动放行，破坏性命令/敏感凭据/未授权越界与 `git push` 自动拦截，并输出审计日志 `approvals.jsonl`；支持 `-AllowNetworkHost` 按域名最小权限放行及 `-OnUncertain pause` 暂停交由主 Agent 研判。
-  - **`codex-auto`**：交由 Codex CLI 内置 Guardian 自动审核（`--approve-for-me` / `approvals_reviewer=auto_review`），在 RPC / Goal 模式下同样汇总 Guardian 审核结果至 `approvals.jsonl` 与报告摘要。
+  - **`codex-auto`**：交由 Codex CLI 内置 Guardian 自动审核（`--approve-for-me` / `--approvals-reviewer auto-review`，旧版兼容 `approvals_reviewer=auto_review`），在 RPC / Goal 模式下同样汇总 Guardian 审核结果至 `approvals.jsonl` 与报告摘要。
   - **`none`（无审核模式，强制用户授权）**：彻底跳过审批与沙箱，必须提前取得用户明确允许并同时传入 `-ApprovalMode none -UserApprovedNoReview`，否则脚本会在启动 Codex 前直接拦截（退出码 `16`）。
 - **精准指挥 GPT-6.2 Sol / Astra**：
   - 默认 `gpt-6.2-sol` + `xhigh`（可在 `config.json` 修改），复杂跨模块攻坚可切 `gpt-6.2-astra` + `max`。
   - 默认模型和推理强度只用于新会话；按 `-SessionId` 续跑或自动重试恢复会话时，不会重新套用 `config.json` 的默认值。仅显式传入的 `-Model` / `-Effort` 会覆盖对应设置，两项可独立指定。原生 `codex exec resume` 的会话设置保留需 Codex CLI 0.178.0 或更新版本。
+  - Codex CLI 0.180.0 起原生支持 `--effort` 和 `--approvals-reviewer`。Worker 自动检查本机 CLI 的 `exec --help` / `exec resume --help`（每种入口每次运行最多一次，不消耗模型额度），支持时优先使用原生选项；旧版或检查失败时仍用 `-c` 兼容写法。RPC / Goal 路径及默认审批模式保持不变。
   - 采用 XML 分块任务单（含 `<review_criteria>` 前置审查标准）与自动注入的反懒惰执行铁律（`resources/guardrails.md`）。
   - 内置 `references/gpt-6.2-sol-prompting.md` 实战调优指南。
 - **双层子代理加速**：
